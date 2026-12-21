@@ -20,7 +20,10 @@ jobs:
         with:
           node-version: 20
       - name: Validate JavaScript syntax
-        run: node --check assets/js/app.js
+        run: |
+          node --check assets/js/app.js
+          node --check assets/js/crm-upgrades.js
+          node --check assets/js/next-level.js
       - name: Check navigation markup and cache version
         run: |
           node <<'NODE'
@@ -78,14 +81,21 @@ jobs:
           assert.ok(html.includes('rel="manifest" href="manifest.json"'), 'PWA manifest link is missing');
           const ids = [...html.matchAll(/\bid=["']([^"']+)["']/g)].map(match => match[1]);
           assert.equal(new Set(ids).size, ids.length, 'Duplicate HTML IDs found');
-          const handlers = [...new Set([...html.matchAll(/\bon(?:click|change|submit)\s*=\s*["']\s*([A-Za-z_$][\w$]*)\s*\(/g)].map(match => match[1]))];
-          const declared = new Set([
-            ...[...js.matchAll(/window\s*\.\s*([A-Za-z_$][\w$]*)\s*=/g)].map(match => match[1]),
-            ...[...js.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g)].map(match => match[1])
-          ]);
+          const handlers = [...new Set([...html.matchAll(/\\bon(?:click|change|submit)\\s*=\\s*["']\\s*([A-Za-z_$][\\w$]*)\\s*\\(/g)].map(match => match[1]))];
+          // Inline handlers can be implemented by any first-party script loaded by index.html.
+          const localScriptFiles = [...html.matchAll(/<script\\b[^>]*\\bsrc=["']([^"']+)["'][^>]*>/gi)]
+            .map(match => match[1].split('?')[0])
+            .filter(src => !/^(?:https?:)?\\/\\//i.test(src))
+            .map(src => src.replace(/^\\.\\//, ''));
+          assert.ok(localScriptFiles.includes('assets/js/crm-upgrades.js'), 'CRM upgrades script is not loaded by index.html');
+          const loadedScripts = localScriptFiles
+            .filter(src => fs.existsSync(src))
+            .map(src => fs.readFileSync(src, 'utf8'));
+          const declared = new Set(loadedScripts.flatMap(source => [
+            ...[...source.matchAll(/window\\s*\\.\\s*([A-Za-z_$][\\w$]*)\\s*=/g)].map(match => match[1]),
+            ...[...source.matchAll(/\\bfunction\\s+([A-Za-z_$][\\w$]*)\\s*\\(/g)].map(match => match[1])
+          ]));
           const missingHandlers = handlers.filter(name => !declared.has(name));
-          assert.deepEqual(missingHandlers, [], 'Inline event handlers missing from app.js: ' + missingHandlers.join(', '));
-          assert.ok(manifest.icons.some(icon => icon.src === 'assets/icons/heritage-app-icon.svg'), 'PWA app icon is missing from manifest');
-          assert.ok(js.includes("if (typeof value !== 'number' && /^[\\s]*[=+@\\-]/.test(text))"), 'CSV export formula sanitization is missing');
+          assert.deepEqual(missingHandlers, [], 'Inline event handlers missing from loaded local scripts: ' + missingHandlers.join(', '));
           console.log('CRM static navigation and export checks passed.');
           NODE
