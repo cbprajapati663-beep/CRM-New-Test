@@ -494,3 +494,84 @@
         padding: 14px;
     }
 }
+
+/* Next-Level Automation, OCR & Diagnostics Styles */
+.haf-diag-banner {
+    margin: 10px 0 12px;
+    padding: 10px 12px;
+    border-radius: 9px;
+    background: rgba(245, 158, 11, 0.12);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fde68a;
+    font-size: 0.8rem;
+    line-height: 1.45;
+}
+
+.haf-pill {
+    display: inline-block;
+    padding: 2px 9px;
+    border-radius: 999px;
+    font-size: 0.7rem;
+    font-weight: 800;
+    letter-spacing: 0.03em;
+}
+
+.haf-pill.ok {
+    background: rgba(16, 185, 129, 0.15);
+    border: 1px solid rgba(16, 185, 129, 0.45);
+    color: #6ee7b7;
+}
+
+.haf-pill.warn {
+    background: rgba(245, 158, 11, 0.15);
+    border: 1px solid rgba(245, 158, 11, 0.45);
+    color: #fde68a;
+}
+
+.haf-pill.err {
+    background: rgba(239, 68, 68, 0.15);
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    color: #fca5a5;
+}
+
+.haf-ocr-card {
+    margin-top: 10px;
+    padding: 14px;
+    border-radius: 10px;
+    background: #0d121e;
+    border: 1px solid rgba(56, 189, 248, 0.4);
+}
+
+.haf-ocr-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 10px;
+    color: #f3f4f6;
+}
+
+.haf-ocr-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+    gap: 10px;
+    font-size: 0.82rem;
+    color: #f3f4f6;
+}
+
+.haf-ocr-grid small {
+    display: block;
+    color: var(--text-muted, #9ca3af);
+    font-size: 0.68rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    margin-bottom: 2px;
+}
+
+.haf-auto-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 440px), 1fr));
+    gap: 16px;
+}
+

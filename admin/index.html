@@ -88,6 +88,7 @@
     <button class="tab-link" id="tabDataHealth" onclick="switchView('datahealth')">🩺 Data Health <span class="tab-badge" id="badge-datahealth-count">0</span></button>
     <button class="tab-link" id="tabWorkflow" onclick="switchView('workflow')">⚙️ Smart Workflow <span class="tab-badge" id="badge-workflow-count">0</span></button>
     <button class="tab-link" id="tabAnalytics" onclick="switchView('analytics')">📈 Analytics & Insights</button>
+    <button class="tab-link" id="tabAutomation" onclick="switchView('automation')">⚡ Automation & Lender Hub</button>
 </div>
 
 <!-- Operational Stats Bar -->
@@ -383,6 +384,118 @@
                     <p class="haf-chart-sub">Disbursed volume aur lead contribution leaderboard</p>
                     <div id="anChartDealers" class="haf-rank-list"></div>
                 </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- VIEW: Automation, Cloud Auth, OCR & Lender Hub -->
+<div id="view-automation" style="display:none;">
+    <div class="panel">
+        <div class="haf-analytics-toolbar">
+            <div>
+                <div class="panel-title">⚡ Automation, Cloud Auth & Lender Hub</div>
+                <div style="color:var(--text-muted);font-size:.8rem;margin-top:4px;">Firebase Auth cutover, Storage diagnostics, OCR document verification, 9 AM reminders, WhatsApp Cloud API aur CIBIL/lender webhooks.</div>
+            </div>
+            <button type="button" class="btn-action" onclick="refreshAutomationHub()">↻ Refresh Status</button>
+        </div>
+
+        <div id="autoStatusGrid" class="haf-kpi-grid"></div>
+
+        <div class="haf-auto-grid">
+            <div class="haf-section-card">
+                <h3>🔐 Firebase Auth & Storage Cutover</h3>
+                <p id="autoFirebaseSummary" style="font-size:.78rem;color:var(--text-muted);margin:0 0 10px;"></p>
+                <div class="haf-field-row">
+                    <div>
+                        <label class="haf-field-label" for="autoFbEmail">Firebase Auth Email</label>
+                        <input id="autoFbEmail" type="email" class="haf-input" placeholder="admin@heritage.example" autocomplete="username">
+                    </div>
+                    <div>
+                        <label class="haf-field-label" for="autoFbPassword">Firebase Auth Password</label>
+                        <input id="autoFbPassword" type="password" class="haf-input" placeholder="Password" autocomplete="current-password">
+                    </div>
+                </div>
+                <div class="haf-btn-row">
+                    <button type="button" class="btn-action" style="background:var(--primary);color:#111;font-weight:800;" onclick="signInFirebaseAuthBridge()">🔑 Connect Firebase Auth</button>
+                    <button type="button" class="btn-action" onclick="signOutFirebaseAuthBridge()">Sign Out</button>
+                    <button type="button" class="btn-action" style="background:#0f766e;color:#fff;" onclick="copyStorageRulesSnippet()">📋 Copy Storage Rules</button>
+                </div>
+                <div id="autoFbStatus" class="haf-status-msg" role="status" aria-live="polite"></div>
+            </div>
+
+            <div class="haf-section-card">
+                <h3>🔍 Smart OCR Document Verification</h3>
+                <div class="haf-field-row">
+                    <div>
+                        <label class="haf-field-label" for="autoOcrLead">Match Customer (Optional)</label>
+                        <select id="autoOcrLead" class="haf-select"></select>
+                    </div>
+                    <div>
+                        <label class="haf-field-label" for="autoOcrCategory">Document Category</label>
+                        <select id="autoOcrCategory" class="haf-select">
+                            <option>Aadhaar Card</option>
+                            <option>PAN Card</option>
+                            <option>RC Book / Smart Card</option>
+                            <option>Bank Statement</option>
+                            <option>Driving Licence</option>
+                            <option>Insurance Copy</option>
+                            <option>NOC</option>
+                            <option>Other</option>
+                        </select>
+                    </div>
+                </div>
+                <label class="haf-field-label" for="autoOcrFile">Upload Image / PDF (max 10 MB)</label>
+                <input id="autoOcrFile" type="file" accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf" class="haf-input">
+                <div class="haf-btn-row">
+                    <button type="button" class="btn-action" style="background:#38bdf8;color:#082f49;font-weight:800;" onclick="runHubOcrVerification()">🔍 Verify Document with OCR</button>
+                </div>
+                <div id="autoOcrStatus" class="haf-status-msg" role="status" aria-live="polite"></div>
+                <div id="autoOcrResult"></div>
+            </div>
+
+            <div class="haf-section-card">
+                <h3>⏰ 9 AM Reminders & WhatsApp Business Cloud API</h3>
+                <div class="haf-field-row">
+                    <div>
+                        <label class="haf-field-label" for="autoWaPhone">Recipient Mobile (10-digit Indian)</label>
+                        <input id="autoWaPhone" type="tel" class="haf-input" placeholder="e.g. 9876543210">
+                    </div>
+                    <div style="display:flex;align-items:flex-end;">
+                        <label style="display:flex;align-items:center;gap:8px;font-size:.8rem;color:#e5e7eb;cursor:pointer;padding-bottom:8px;">
+                            <input id="autoDigestSendWa" type="checkbox"> Dispatch 9 AM digest via Cloud API
+                        </label>
+                    </div>
+                </div>
+                <label class="haf-field-label" for="autoWaMessage">Test WhatsApp Message</label>
+                <textarea id="autoWaMessage" class="haf-textarea" style="min-height:76px;" placeholder="Namaste! Heritage CRM se aapka reminder message."></textarea>
+                <div class="haf-btn-row">
+                    <button type="button" class="btn-action" style="background:#7c3aed;color:#fff;font-weight:700;" onclick="runDailyDigestNow()">⏰ Run 9 AM Digest Now</button>
+                    <button type="button" class="btn-action" style="background:#16a34a;color:#fff;font-weight:800;" onclick="sendCloudWhatsAppTest()">📨 Send via Cloud API</button>
+                </div>
+                <div id="autoWaStatus" class="haf-status-msg" role="status" aria-live="polite"></div>
+                <div id="autoWaFallbackWrap" style="margin-top:8px;"></div>
+                <div id="autoDigestOutput" class="haf-preview-box" style="margin-top:10px;">Click "Run 9 AM Digest Now" to preview today's overdue & due-today summary.</div>
+            </div>
+
+            <div class="haf-section-card">
+                <h3>🏦 CIBIL Pre-Screen & Lender Webhook Feed</h3>
+                <div class="haf-field-row">
+                    <div><label class="haf-field-label" for="cibilScoreInput">Credit Score (300–900)</label><input id="cibilScoreInput" type="number" min="300" max="900" value="745" class="haf-input"></div>
+                    <div><label class="haf-field-label" for="cibilIncomeInput">Monthly Income (₹)</label><input id="cibilIncomeInput" type="number" min="1" value="65000" class="haf-input"></div>
+                    <div><label class="haf-field-label" for="cibilExistingEmiInput">Existing EMI (₹)</label><input id="cibilExistingEmiInput" type="number" min="0" value="8000" class="haf-input"></div>
+                    <div><label class="haf-field-label" for="cibilLoanInput">Requested Loan (₹)</label><input id="cibilLoanInput" type="number" min="1" value="500000" class="haf-input"></div>
+                    <div><label class="haf-field-label" for="cibilVehValInput">Vehicle Value (₹)</label><input id="cibilVehValInput" type="number" min="0" value="650000" class="haf-input"></div>
+                    <div><label class="haf-field-label" for="cibilTenureInput">Tenure (Months)</label><input id="cibilTenureInput" type="number" min="6" max="120" value="60" class="haf-input"></div>
+                    <div><label class="haf-field-label" for="cibilRateInput">Est. Rate (%)</label><input id="cibilRateInput" type="number" min="0" max="40" step="0.1" value="10.5" class="haf-input"></div>
+                    <div><label class="haf-field-label" for="cibilDocsInput">Docs Ready (0–11)</label><input id="cibilDocsInput" type="number" min="0" max="11" value="6" class="haf-input"></div>
+                </div>
+                <div class="haf-btn-row">
+                    <button type="button" class="btn-action" style="background:var(--primary);color:#111;font-weight:800;" onclick="runCibilPreScreen()">📊 Evaluate Eligibility</button>
+                </div>
+                <div id="cibilResultArea"></div>
+                <h4 style="margin:14px 0 6px;font-size:.82rem;color:#cbd5e1;">🔗 Signed Lender Webhook Events</h4>
+                <div id="autoWebhookEvents" class="haf-preview-box">Endpoint: POST /api/webhooks/lender-status</div>
             </div>
         </div>
     </div>
@@ -1496,7 +1609,7 @@
    <button type="button" class="btn-action" onclick="exportDocumentChecklist()">📄 Export Checklist CSV</button>
    <button type="button" class="btn-action" onclick="closeDocumentTracker()">Close</button>
   </div>
-  <p style="font-size:.76rem;color:var(--text-muted);margin:12px 0 0;">PDF, JPG/JPEG, PNG, WEBP, Word, Excel, TXT aur CSV files (max 15 MB/file). “Aadhaar Card” aur “Other” category mein multiple files ek saath select kar sakte hain. Security ke liye customer document uploads Firebase Cloud Storage mein hi save hote hain (device par unencrypted fallback disabled hai). Share checkbox optional hai: agar koi checkbox select nahi hai to sabhi uploaded documents share ke liye select honge. Ek file original format mein aur multiple files ZIP ban kar share/download hongi. Cloud access Firebase Storage rules aur authentication par depend karta hai.</p>
+  <p style="font-size:.76rem;color:var(--text-muted);margin:12px 0 0;">PDF, JPG/JPEG, PNG, WEBP, Word, Excel, TXT aur CSV files (max 15 MB/file). Cloud Storage ready hone par files seedhe Firebase Cloud mein save hoti hain. Agar Cloud Storage permission denied ho to aap <strong>Save in Device Vault Now</strong> se browser mein save karke baad mein <strong>☁️ Sync</strong> kar sakte hain. Har file par <strong>🔍 OCR</strong> button se automated verification chalayein.</p>
  </div>
 </div>
 
@@ -1727,6 +1840,7 @@
 
 <script src="assets/js/app.js?v=role-default-zero-access-fix-20261026-1"></script>
 <script src="assets/js/crm-upgrades.js?v=20261221-1"></script>
+<script src="assets/js/next-level.js?v=20261221-1"></script>
 <script>
   // Keep the public CRM URL client-only; expose the IT Admin login only at /admin/.
   (function () {

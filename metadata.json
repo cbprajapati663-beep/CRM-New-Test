@@ -1,4 +1,5 @@
 {
   "name": "Heritage FinTech Core",
-  "description": "Heritage FinTech Core — Professional Auto Finance CRM for vehicle-finance leads, follow-ups, dealer ledger, payout desk, and delivery-order workflows."
+  "description": "Heritage FinTech Core — Professional Auto Finance CRM for vehicle-finance leads, follow-ups, dealer ledger, payout desk, and delivery-order workflows.",
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

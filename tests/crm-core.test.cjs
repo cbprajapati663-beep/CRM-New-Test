@@ -102,6 +102,9 @@ test('HTML integrity across index.html and admin/index.html', () => {
     assert.ok(html.includes('assets/js/crm-upgrades.js'), `${rel}: crm-upgrades.js missing`);
     assert.ok(html.includes('id="tabAnalytics"'), `${rel}: tabAnalytics missing`);
     assert.ok(html.includes('id="view-analytics"'), `${rel}: view-analytics missing`);
+    assert.ok(html.includes('id="tabAutomation"'), `${rel}: tabAutomation missing`);
+    assert.ok(html.includes('id="view-automation"'), `${rel}: view-automation missing`);
+    assert.ok(html.includes('assets/js/next-level.js'), `${rel}: next-level.js missing`);
     assert.ok(html.includes('id="backupRestoreModal"'), `${rel}: backupRestoreModal missing`);
     assert.ok(html.includes('id="messageTemplatesModal"'), `${rel}: messageTemplatesModal missing`);
 
@@ -117,13 +120,20 @@ test('HTML integrity across index.html and admin/index.html', () => {
   }
 });
 
-test('Firebase security reference files exist and deny by default', () => {
+test('Firebase security reference files & Cloud Functions support tenantSlug', () => {
   const fsRules = fs.readFileSync(path.join(ROOT, 'firebase/firestore.rules'), 'utf8');
   const stRules = fs.readFileSync(path.join(ROOT, 'firebase/storage.rules'), 'utf8');
+  const fnCode = fs.readFileSync(path.join(ROOT, 'functions/index.js'), 'utf8');
   assert.ok(fsRules.includes('allow read, write: if false;'));
   assert.ok(fsRules.includes('match /leads/{leadId}'));
+  assert.ok(fsRules.includes('tenantSlug'));
   assert.ok(stRules.includes('allow read, write: if false;'));
+  assert.ok(stRules.includes('customer-documents/{tenantSlug}/{leadId}/{fileName}'));
   assert.ok(stRules.includes('15 * 1024 * 1024'));
+  assert.ok(fnCode.includes('dailyFollowupReminder'));
+  assert.ok(fnCode.includes('sendWhatsAppMessage'));
+  assert.ok(fnCode.includes('setTenantUserClaims'));
+  assert.ok(fnCode.includes('lenderWebhookReceiver'));
 });
 
 test('Live server security headers, health endpoint, and access boundaries', async () => {
@@ -136,18 +146,56 @@ test('Live server security headers, health endpoint, and access boundaries', asy
   assert.equal(health.headers.get('x-powered-by'), null);
 
   // Private files stay blocked
-  for (const blocked of ['/server.js', '/package.json', '/.env.example', '/firebase/firestore.rules']) {
+  for (const blocked of ['/server.js', '/package.json', '/.env.example', '/firebase/firestore.rules', '/functions/index.js']) {
     const res = await fetch(`${base}${blocked}`);
     assert.equal(res.status, 404, `${blocked} must return 404`);
   }
 
   // New public upgrade assets are served cleanly
-  for (const pub of ['/', '/admin/', '/assets/css/upgrades.css', '/assets/js/crm-upgrades.js']) {
+  for (const pub of ['/', '/admin/', '/assets/css/upgrades.css', '/assets/js/crm-upgrades.js', '/assets/js/next-level.js']) {
     const res = await fetch(`${base}${pub}`);
     assert.equal(res.status, 200, `${pub} must return 200`);
   }
 
-  // Auth boundaries
+  // Integrations status exposes booleans only
+  const intStatus = await fetch(`${base}/api/integrations/status`);
+  assert.equal(intStatus.status, 200);
+  const iJson = await intStatus.json();
+  assert.equal(typeof iJson.geminiOcrConfigured, 'boolean');
+  assert.equal(typeof iJson.whatsappCloudConfigured, 'boolean');
+  assert.equal(typeof iJson.webhookSecretConfigured, 'boolean');
+
+  // CIBIL Pre-Screen returns deterministic internal evaluation
+  const cibil = await fetch(`${base}/api/cibil/eligibility-check`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      creditScore: 775,
+      monthlyIncome: 75000,
+      existingEmi: 5000,
+      requestedLoan: 500000,
+      vehicleValue: 680000,
+      tenureMonths: 60,
+      annualRate: 10,
+      docsCompleted: 6
+    })
+  });
+  assert.equal(cibil.status, 200);
+  const cJson = await cibil.json();
+  assert.equal(cJson.tier, 'Prime');
+  assert.equal(cJson.source, 'internal-prescreen');
+
+  // Protected / unconfigured automation endpoints fail closed
+  const unauthEvents = await fetch(`${base}/api/webhooks/events`);
+  assert.equal(unauthEvents.status, 401);
+
+  const unauthDigest = await fetch(`${base}/api/automation/daily-digest`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ leads: [] })
+  });
+  assert.equal(unauthDigest.status, 401);
+
   const unauthChange = await fetch(`${base}/api/admin/change-password`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },

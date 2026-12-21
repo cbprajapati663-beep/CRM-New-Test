@@ -1,7 +1,8 @@
 rules_version = '2';
 
-// Heritage FinTech Core — Production Reference Firebase Storage Security Rules
-// Prerequisite: Firebase Authentication with { role, tenantId } custom claims.
+// Heritage FinTech Core — Production Firebase Storage Security Rules
+// Supports both raw tenantId and normalized tenantSlug custom claims
+// (e.g., tenantId: "heritage auto finance", tenantSlug: "heritage_auto_finance").
 service firebase.storage {
   match /b/{bucket}/o {
 
@@ -9,10 +10,25 @@ service firebase.storage {
       return request.auth != null;
     }
 
-    function isTenantMember(tenantId) {
+    function isSuperAdmin() {
+      return isSignedIn() && request.auth.token.role == 'superadmin';
+    }
+
+    function isTenantMember(tenantPathSegment) {
       return isSignedIn() && (
-        request.auth.token.role == 'superadmin' ||
-        request.auth.token.tenantId == tenantId
+        isSuperAdmin() ||
+        request.auth.token.tenantId == tenantPathSegment ||
+        request.auth.token.tenantSlug == tenantPathSegment
+      );
+    }
+
+    function isTenantAdmin(tenantPathSegment) {
+      return isSignedIn() && (
+        isSuperAdmin() ||
+        (request.auth.token.role == 'tenant_admin' && (
+          request.auth.token.tenantId == tenantPathSegment ||
+          request.auth.token.tenantSlug == tenantPathSegment
+        ))
       );
     }
 
@@ -28,14 +44,12 @@ service firebase.storage {
       return request.resource.size > 0 && request.resource.size <= 15 * 1024 * 1024;
     }
 
-    // Matches app upload path: customer-documents/<tenantId>/<leadId>/<timestamp>_<index>_<filename>
-    match /customer-documents/{tenantId}/{leadId}/{fileName} {
-      allow read: if isTenantMember(tenantId);
-      allow create, update: if isTenantMember(tenantId) && isAllowedDocumentType() && isValidDocumentSize();
-      allow delete: if isSignedIn() && (
-        request.auth.token.role == 'superadmin' ||
-        (request.auth.token.role == 'tenant_admin' && request.auth.token.tenantId == tenantId)
-      );
+    // Matches app upload path:
+    // customer-documents/<tenantSlug>/<leadId>/<timestamp>_<index>_<filename>
+    match /customer-documents/{tenantSlug}/{leadId}/{fileName} {
+      allow read: if isTenantMember(tenantSlug);
+      allow create, update: if isTenantMember(tenantSlug) && isAllowedDocumentType() && isValidDocumentSize();
+      allow delete: if isTenantAdmin(tenantSlug);
     }
 
     // Deny everything else by default.

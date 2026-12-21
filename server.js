@@ -151,6 +151,398 @@ app.get('/api/health', (_req, res) => {
   res.json({ ok: true, uptime: Math.floor(process.uptime()) });
 });
 
+// --- Next-Level Automation, OCR & Lender Integration APIs ---
+const MAX_OCR_BYTES = 10 * 1024 * 1024;
+const ALLOWED_OCR_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'application/pdf']);
+const lenderWebhookEvents = []; // Ring buffer of latest 50 verified webhook events (in-memory)
+const reminderRuns = []; // Ring buffer of latest 20 daily digest runs (in-memory)
+
+function normalizeIndianPhoneServer(mobile) {
+  const digits = String(mobile || '').replace(/\D/g, '');
+  if (digits.length === 10) return '91' + digits;
+  if (digits.length === 12 && digits.startsWith('91')) return digits;
+  return '';
+}
+
+function getWhatsAppConfig() {
+  const token = String(process.env.WHATSAPP_ACCESS_TOKEN || '').trim();
+  const phoneNumberId = String(process.env.WHATSAPP_PHONE_NUMBER_ID || '').trim();
+  const version = String(process.env.WHATSAPP_GRAPH_API_VERSION || 'v21.0').trim() || 'v21.0';
+  return { token, phoneNumberId, version, configured: Boolean(token && phoneNumberId) };
+}
+
+function getWebhookSecret() {
+  return String(process.env.LENDER_WEBHOOK_SECRET || '').trim();
+}
+
+function getCronSecret() {
+  return String(process.env.AUTOMATION_CRON_SECRET || '').trim();
+}
+
+function timingSafeMatch(aStr, bStr) {
+  const a = crypto.createHash('sha256').update(String(aStr || '')).digest();
+  const b = crypto.createHash('sha256').update(String(bStr || '')).digest();
+  return crypto.timingSafeEqual(a, b);
+}
+
+let cachedGenAiClient = null;
+async function getGeminiClient() {
+  const apiKey = String(process.env.GEMINI_API_KEY || '').trim();
+  if (!apiKey) return null;
+  if (cachedGenAiClient) return cachedGenAiClient;
+  const { GoogleGenAI } = await import('@google/genai');
+  cachedGenAiClient = new GoogleGenAI({
+    apiKey,
+    httpOptions: { headers: { 'User-Agent': 'aistudio-build' } }
+  });
+  return cachedGenAiClient;
+}
+
+async function sendMetaWhatsAppText(to, bodyText) {
+  const cfg = getWhatsAppConfig();
+  if (!cfg.configured) {
+    const err = new Error('WhatsApp Business Cloud API credentials are not configured.');
+    err.status = 503;
+    throw err;
+  }
+  const normalized = normalizeIndianPhoneServer(to);
+  if (!normalized) {
+    const err = new Error('Please provide a valid 10-digit Indian mobile number.');
+    err.status = 400;
+    throw err;
+  }
+  const url = `https://graph.facebook.com/${encodeURIComponent(cfg.version)}/${encodeURIComponent(cfg.phoneNumberId)}/messages`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${cfg.token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      messaging_product: 'whatsapp',
+      to: normalized,
+      type: 'text',
+      text: { body: String(bodyText || '').slice(0, 4096) }
+    })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    const err = new Error(data?.error?.message || `WhatsApp Cloud API returned ${resp.status}`);
+    err.status = 502;
+    throw err;
+  }
+  return { messageId: data?.messages?.[0]?.id || null, to: normalized };
+}
+
+function requireAdminOrCron(req, res, next) {
+  pruneExpiredSessions();
+  const token = extractBearerToken(req);
+  if (token && adminSessions.has(token)) {
+    adminSessions.get(token).lastSeen = Date.now();
+    return next();
+  }
+  const cronSecret = getCronSecret();
+  const headerSecret = String(req.headers['x-cron-secret'] || '').trim();
+  if (cronSecret && headerSecret && timingSafeMatch(headerSecret, cronSecret)) {
+    return next();
+  }
+  return res.status(401).json({ error: 'Admin session or valid cron secret required.' });
+}
+
+app.get('/api/integrations/status', (_req, res) => {
+  res.json({
+    geminiOcrConfigured: Boolean(String(process.env.GEMINI_API_KEY || '').trim()),
+    whatsappCloudConfigured: getWhatsAppConfig().configured,
+    webhookSecretConfigured: Boolean(getWebhookSecret()),
+    cronSecretConfigured: Boolean(getCronSecret()),
+    cibilLiveApiConfigured: Boolean(String(process.env.CIBIL_API_KEY || '').trim()),
+    adminConfigured: Boolean(getEnvAdminPassword() || claimedAdminRecord),
+    recentWebhookCount: lenderWebhookEvents.length,
+    recentReminderRuns: reminderRuns.length
+  });
+});
+
+// Server-side OCR document verification using @google/genai Interactions API
+app.post('/api/ocr/verify-document', express.json({ limit: '16mb' }), async (req, res) => {
+  if (isRateLimited(req, 'ocr-verify', 20, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many OCR requests. Please wait a few minutes.' });
+  }
+  const ai = await getGeminiClient();
+  if (!ai) {
+    return res.status(503).json({
+      error: 'Document OCR service is not configured yet. Add GEMINI_API_KEY in Settings → Secrets to enable automated verification.'
+    });
+  }
+
+  const mimeType = String(req.body?.mimeType || '').trim().toLowerCase();
+  const base64Data = String(req.body?.base64Data || '').replace(/^data:[^;]+;base64,/, '').trim();
+  const expectedCategory = String(req.body?.expectedCategory || '').trim().slice(0, 80);
+  const expectedName = String(req.body?.expectedName || '').trim().slice(0, 120);
+  const expectedVehicle = String(req.body?.expectedVehicle || '').trim().slice(0, 40);
+
+  if (!ALLOWED_OCR_MIMES.has(mimeType)) {
+    return res.status(400).json({ error: 'Supported OCR formats: JPG, PNG, WEBP, PDF.' });
+  }
+  if (!base64Data || !/^[A-Za-z0-9+/=\r\n]+$/.test(base64Data)) {
+    return res.status(400).json({ error: 'Invalid base64 document payload.' });
+  }
+  const approxBytes = Math.floor((base64Data.length * 3) / 4);
+  if (approxBytes > MAX_OCR_BYTES) {
+    return res.status(413).json({ error: 'Document must be 10 MB or smaller for OCR verification.' });
+  }
+
+  const prompt = [
+    'Analyze this Indian auto-finance customer document carefully.',
+    expectedCategory ? `Expected checklist category: ${expectedCategory}` : '',
+    expectedName ? `Expected customer name: ${expectedName}` : '',
+    expectedVehicle ? `Expected vehicle registration number: ${expectedVehicle}` : '',
+    'Mask any sensitive ID numbers (e.g., show only last 4 digits like XXXX-XXXX-1234).',
+    'Evaluate image clarity/legibility (0-100), check if holder name matches expected customer name, and list any red flags or blur/crop issues.'
+  ].filter(Boolean).join('\n');
+
+  const contentBlock = mimeType === 'application/pdf'
+    ? { type: 'document', mime_type: mimeType, data: base64Data }
+    : { type: 'image', mime_type: mimeType, data: base64Data };
+
+  try {
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction: 'You are an Indian auto-finance KYC document verification specialist. Respond strictly in the requested JSON schema. Never expose full Aadhaar/PAN/bank account numbers — always mask all but the last 4 characters.',
+      input: [contentBlock, { type: 'text', text: prompt }],
+      store: false,
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            documentType: { type: 'string' },
+            holderName: { type: 'string' },
+            maskedIdNumber: { type: 'string' },
+            vehicleRegNo: { type: 'string' },
+            issueOrExpiryDate: { type: 'string' },
+            legibilityScore: { type: 'integer' },
+            categoryMatches: { type: 'boolean' },
+            nameMatchesCustomer: { type: 'boolean' },
+            verificationStatus: { type: 'string', enum: ['Verified', 'Needs Review', 'Rejected'] },
+            issues: { type: 'array', items: { type: 'string' } },
+            summary: { type: 'string' }
+          },
+          required: ['documentType', 'legibilityScore', 'verificationStatus', 'issues', 'summary']
+        }
+      }
+    });
+    const raw = String(interaction.output_text || '{}').trim();
+    const parsed = JSON.parse(raw);
+    return res.json({ ok: true, result: parsed, checkedAt: new Date().toISOString() });
+  } catch (err) {
+    console.error('OCR verification error:', err && err.message ? err.message : err);
+    const status = err && Number(err.status) === 403 ? 403 : 502;
+    return res.status(status).json({ error: 'OCR verification failed. Check GEMINI_API_KEY and document clarity.' });
+  }
+});
+
+// Server-side WhatsApp Business Cloud API sender
+app.post('/api/whatsapp/send', async (req, res) => {
+  if (isRateLimited(req, 'wa-send', 30, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Rate limit reached for WhatsApp messages. Please wait.' });
+  }
+  const to = String(req.body?.to || '').trim();
+  const message = String(req.body?.message || '').trim();
+  const normalized = normalizeIndianPhoneServer(to);
+  if (!normalized || !message) {
+    return res.status(400).json({ error: 'Valid 10-digit Indian mobile number and message are required.' });
+  }
+  const fallbackUrl = `https://wa.me/${normalized}?text=${encodeURIComponent(message)}`;
+  if (!getWhatsAppConfig().configured) {
+    return res.status(503).json({
+      error: 'WhatsApp Business Cloud API secrets are not set yet. Use the direct WhatsApp link below or add WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID in Settings → Secrets.',
+      fallbackUrl
+    });
+  }
+  try {
+    const sent = await sendMetaWhatsAppText(to, message);
+    return res.json({ ok: true, ...sent });
+  } catch (err) {
+    return res.status(err.status || 502).json({ error: err.message, fallbackUrl });
+  }
+});
+
+// Automated 9 AM IST digest preview/trigger endpoint
+app.post('/api/automation/daily-digest', requireAdminOrCron, async (req, res) => {
+  const leads = Array.isArray(req.body?.leads) ? req.body.leads.slice(0, 500) : [];
+  const recipientPhone = String(req.body?.recipientPhone || '').trim();
+  const sendWhatsApp = Boolean(req.body?.sendWhatsApp);
+  const now = new Date();
+  const istParts = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).formatToParts(now);
+  const byType = Object.fromEntries(istParts.map((p) => [p.type, p.value]));
+  const todayIST = `${byType.year}-${byType.month}-${byType.day}`;
+  const closed = new Set(['Disbursed', 'Rejected', 'Not Interested', 'Cancelled']);
+
+  let overdue = 0;
+  let dueToday = 0;
+  const dueNames = [];
+  for (const l of leads) {
+    if (!l || typeof l !== 'object') continue;
+    if (closed.has(String(l.status || ''))) continue;
+    const fd = String(l.followDate || l.followUpDate || '').slice(0, 10);
+    if (!fd || fd > todayIST) continue;
+    if (fd < todayIST) overdue++;
+    else dueToday++;
+    if (dueNames.length < 5) dueNames.push(String(l.name || 'Customer').slice(0, 60));
+  }
+
+  const digestText = [
+    `🔔 Heritage CRM 9 AM Digest (${todayIST})`,
+    `Overdue Follow-ups: ${overdue}`,
+    `Due Today: ${dueToday}`,
+    dueNames.length ? 'Top Leads: ' + dueNames.join(', ') : 'No pending follow-ups for today.'
+  ].join('\n');
+
+  let whatsappStatus = 'skipped';
+  if (sendWhatsApp && recipientPhone) {
+    try {
+      await sendMetaWhatsAppText(recipientPhone, digestText);
+      whatsappStatus = 'sent';
+    } catch (err) {
+      whatsappStatus = 'failed: ' + err.message;
+    }
+  }
+
+  const run = { date: todayIST, overdue, dueToday, whatsappStatus, executedAt: now.toISOString() };
+  reminderRuns.unshift(run);
+  if (reminderRuns.length > 20) reminderRuns.length = 20;
+  res.json({ ok: true, ...run, digestText });
+});
+
+// HMAC-SHA256 verified Lender / NBFC Status Webhook
+app.post('/api/webhooks/lender-status', (req, res) => {
+  if (isRateLimited(req, 'lender-webhook', 60, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many webhook requests.' });
+  }
+  const secret = getWebhookSecret();
+  if (!secret) {
+    return res.status(503).json({
+      error: 'Lender webhook receiver requires LENDER_WEBHOOK_SECRET in server Secrets.'
+    });
+  }
+  const sigHeader = String(req.headers['x-webhook-signature'] || '').replace(/^sha256=/i, '').trim();
+  const payloadStr = JSON.stringify(req.body || {});
+  const expected = crypto.createHmac('sha256', secret).update(payloadStr).digest('hex');
+  if (!sigHeader || !timingSafeMatch(sigHeader, expected)) {
+    return res.status(401).json({ error: 'Invalid webhook HMAC-SHA256 signature.' });
+  }
+
+  const allowedStatuses = new Set(['Login Done', 'Sanctioned', 'Disbursed', 'Rejected', 'Query Raised']);
+  const status = String(req.body?.status || '').trim();
+  const leadId = String(req.body?.leadId || '').trim().slice(0, 120);
+  if (!leadId || !allowedStatuses.has(status)) {
+    return res.status(400).json({ error: 'Valid leadId and supported status are required.' });
+  }
+  const event = {
+    id: crypto.randomBytes(8).toString('hex'),
+    leadId,
+    lenderName: String(req.body?.lenderName || '').trim().slice(0, 100),
+    status,
+    approvedAmount: Math.max(0, Number(req.body?.approvedAmount) || 0),
+    disbursedAmount: Math.max(0, Number(req.body?.disbursedAmount) || 0),
+    remarks: String(req.body?.remarks || '').trim().slice(0, 300),
+    receivedAt: new Date().toISOString()
+  };
+  lenderWebhookEvents.unshift(event);
+  if (lenderWebhookEvents.length > 50) lenderWebhookEvents.length = 50;
+  res.json({ ok: true, event });
+});
+
+app.get('/api/webhooks/events', requireAdminSession, (_req, res) => {
+  res.json({ ok: true, events: lenderWebhookEvents, reminderRuns });
+});
+
+// Internal deterministic CIBIL / Auto-Finance Eligibility Pre-Screen
+app.post('/api/cibil/eligibility-check', (req, res) => {
+  const creditScore = Number(req.body?.creditScore);
+  const monthlyIncome = Number(req.body?.monthlyIncome);
+  const existingEmi = Number(req.body?.existingEmi || 0);
+  const requestedLoan = Number(req.body?.requestedLoan);
+  const vehicleValue = Number(req.body?.vehicleValue || 0);
+  const tenureMonths = Number(req.body?.tenureMonths || 60);
+  const annualRate = Number(req.body?.annualRate || 10.5);
+  const docsCompleted = Math.max(0, Math.min(11, Number(req.body?.docsCompleted || 0)));
+
+  if (!Number.isFinite(creditScore) || creditScore < 300 || creditScore > 900) {
+    return res.status(400).json({ error: 'Credit score must be between 300 and 900.' });
+  }
+  if (!Number.isFinite(monthlyIncome) || monthlyIncome <= 0 || !Number.isFinite(requestedLoan) || requestedLoan <= 0) {
+    return res.status(400).json({ error: 'Valid monthly income and requested loan amount are required.' });
+  }
+  if (!Number.isInteger(tenureMonths) || tenureMonths < 6 || tenureMonths > 120) {
+    return res.status(400).json({ error: 'Tenure must be between 6 and 120 months.' });
+  }
+
+  const r = Math.max(0, annualRate) / 1200;
+  const estEmi = r === 0
+    ? requestedLoan / tenureMonths
+    : (requestedLoan * r * Math.pow(1 + r, tenureMonths)) / (Math.pow(1 + r, tenureMonths) - 1);
+  const foirPct = ((existingEmi + estEmi) / monthlyIncome) * 100;
+  const ltvPct = vehicleValue > 0 ? (requestedLoan / vehicleValue) * 100 : null;
+
+  let tier = 'Prime';
+  let indicativeRateBand = '9.0% – 10.5%';
+  let approvalLikelihood = 88;
+  const notes = [];
+
+  if (creditScore < 650) {
+    tier = 'High Risk';
+    indicativeRateBand = '15.0% – 19.0%';
+    approvalLikelihood -= 45;
+    notes.push('Credit score below 650 — NBFC / co-applicant recommended.');
+  } else if (creditScore < 720) {
+    tier = 'Manual Review';
+    indicativeRateBand = '11.5% – 14.5%';
+    approvalLikelihood -= 18;
+    notes.push('Moderate credit score — bank statement strength will be checked.');
+  } else if (creditScore < 760) {
+    tier = 'Standard';
+    indicativeRateBand = '10.0% – 11.75%';
+    approvalLikelihood -= 6;
+  } else {
+    notes.push('Strong bureau score — eligible for preferred bank rates.');
+  }
+
+  if (foirPct > 55) {
+    approvalLikelihood -= 30;
+    if (tier === 'Prime' || tier === 'Standard') tier = 'Manual Review';
+    notes.push(`High FOIR (${foirPct.toFixed(1)}%) — consider higher tenure or down payment.`);
+  } else if (foirPct > 45) {
+    approvalLikelihood -= 12;
+    notes.push(`FOIR (${foirPct.toFixed(1)}%) is borderline above 45%.`);
+  }
+
+  if (ltvPct !== null && ltvPct > 90) {
+    approvalLikelihood -= 15;
+    notes.push(`High LTV (${ltvPct.toFixed(1)}%) — lender may require extra margin money.`);
+  }
+
+  if (docsCompleted < 4) {
+    approvalLikelihood -= 10;
+    notes.push(`Only ${docsCompleted} KYC/income documents marked ready.`);
+  }
+
+  approvalLikelihood = Math.max(5, Math.min(95, approvalLikelihood));
+  res.json({
+    ok: true,
+    source: 'internal-prescreen',
+    liveBureauConfigured: Boolean(String(process.env.CIBIL_API_KEY || '').trim()),
+    tier,
+    indicativeRateBand,
+    approvalLikelihood,
+    estimatedEmi: Math.round(estEmi),
+    foirPct: Number(foirPct.toFixed(1)),
+    ltvPct: ltvPct !== null ? Number(ltvPct.toFixed(1)) : null,
+    notes
+  });
+});
+
 app.get('/api/admin/status', (req, res) => {
   pruneExpiredSessions();
   const envManaged = Boolean(getEnvAdminPassword());

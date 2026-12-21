@@ -980,7 +980,7 @@
             setAdminOperationalDashboardHidden(true);
             return;
         }
-        const requiredFeature = ({pipeline:'pipeline',disbursedhub:'disbursed',dealers:'dealerLedger',payoutdesk:'payoutDesk',followups:'followups',datahealth:'dataHealth',workflow:'smartWorkflow',analytics:'pipeline'})[viewKey];
+        const requiredFeature = ({pipeline:'pipeline',disbursedhub:'disbursed',dealers:'dealerLedger',payoutdesk:'payoutDesk',followups:'followups',datahealth:'dataHealth',workflow:'smartWorkflow',analytics:'pipeline',automation:'pipeline'})[viewKey];
         if (requiredFeature && !isFeatureEnabled(requiredFeature)) {
             alert('Ye feature aapke current subscription plan mein enabled nahi hai. Plan upgrade ya admin se access enable karwayein.');
             return;
@@ -1001,7 +1001,8 @@
             viewKey === 'payoutdesk' ? 'tabSecretPayouts' :
             viewKey === 'datahealth' ? 'tabDataHealth' :
             viewKey === 'workflow' ? 'tabWorkflow' :
-            viewKey === 'analytics' ? 'tabAnalytics' : 'tabFollowups'
+            viewKey === 'analytics' ? 'tabAnalytics' :
+            viewKey === 'automation' ? 'tabAutomation' : 'tabFollowups'
         );
         if (targetBtn) targetBtn.classList.add('active');
 
@@ -1013,7 +1014,8 @@
             followups: ['view-followups', 'block'],
             datahealth: ['view-datahealth', 'block'],
             workflow: ['view-workflow', 'block'],
-            analytics: ['view-analytics', 'block']
+            analytics: ['view-analytics', 'block'],
+            automation: ['view-automation', 'block']
         };
         // Use !important so stale/admin visibility styles cannot expose inactive views.
         Object.entries(viewDisplayByKey).forEach(([key, [id, display]]) => {
@@ -1022,7 +1024,7 @@
             const requiredFeature = ({
                 pipeline: 'pipeline', disbursedhub: 'disbursed', dealers: 'dealerLedger',
                 payoutdesk: 'payoutDesk', followups: 'followups', datahealth: 'dataHealth',
-                workflow: 'smartWorkflow', analytics: 'pipeline'
+                workflow: 'smartWorkflow', analytics: 'pipeline', automation: 'pipeline'
             })[key];
             const visible = key === viewKey && isFeatureEnabled(requiredFeature);
             view.style.setProperty('display', visible ? display : 'none', 'important');
@@ -1093,6 +1095,9 @@
         if (viewKey === 'datahealth') renderDataHealth();
         if (viewKey === 'analytics' && window.hafUpgrades && typeof window.hafUpgrades.renderAnalyticsDashboard === 'function') {
             window.hafUpgrades.renderAnalyticsDashboard();
+        }
+        if (viewKey === 'automation' && window.hafNext && typeof window.hafNext.renderAutomationHub === 'function') {
+            window.hafNext.renderAutomationHub();
         }
     };
 
@@ -1416,7 +1421,8 @@
         'tabFollowups',
         'tabDataHealth',
         'tabWorkflow',
-        'tabAnalytics'
+        'tabAnalytics',
+        'tabAutomation'
     ];
     const ADMIN_OPERATIONAL_VIEW_IDS = [
         'view-disbursedhub',
@@ -1425,7 +1431,8 @@
         'view-followups',
         'view-datahealth',
         'view-workflow',
-        'view-analytics'
+        'view-analytics',
+        'view-automation'
     ];
     const ADMIN_OPERATIONAL_METRIC_IDS = [
         'dashboardOperationalMetrics',
@@ -1474,7 +1481,8 @@
             tabFollowups:'followups', 'view-followups':'followups',
             tabDataHealth:'dataHealth', 'view-datahealth':'dataHealth',
             tabWorkflow:'smartWorkflow', 'view-workflow':'smartWorkflow',
-            tabAnalytics:'pipeline', 'view-analytics':'pipeline'
+            tabAnalytics:'pipeline', 'view-analytics':'pipeline',
+            tabAutomation:'pipeline', 'view-automation':'pipeline'
         };
         const viewTabIds = {
             'view-pipeline':'tabPipeline',
@@ -1484,7 +1492,8 @@
             'view-followups':'tabFollowups',
             'view-datahealth':'tabDataHealth',
             'view-workflow':'tabWorkflow',
-            'view-analytics':'tabAnalytics'
+            'view-analytics':'tabAnalytics',
+            'view-automation':'tabAutomation'
         };
         const viewDisplayValues = {
             'view-pipeline':'grid',
@@ -1494,7 +1503,8 @@
             'view-followups':'block',
             'view-datahealth':'block',
             'view-workflow':'block',
-            'view-analytics':'block'
+            'view-analytics':'block',
+            'view-automation':'block'
         };
 
         // Hide unavailable modules completely. Do not leave a clickable tab/button
@@ -4597,9 +4607,26 @@
             const item=document.createElement('span'); item.style.cssText='display:inline-flex;align-items:center;gap:6px;border:1px solid var(--card-border);border-radius:7px;padding:5px 8px;max-width:100%;';
             const link=document.createElement('a'); link.href=file.url||'#'; link.target='_blank'; link.rel='noopener noreferrer'; link.textContent=file.name||'Document'; link.style.cssText='color:var(--primary);overflow-wrap:anywhere;';
             if(file.localKey)link.onclick=async event=>{event.preventDefault();try{const saved=await getLocalDocument(file.localKey);if(!saved||!saved.blob){alert('Ye file isi browser/device ke local storage mein nahi mili. Original device par open karein ya file dobara upload karein.');return;}const url=URL.createObjectURL(saved.blob);const tab=window.open(url,'_blank');if(!tab){const a=document.createElement('a');a.href=url;a.download=saved.name||file.name||'document';a.click();}setTimeout(()=>URL.revokeObjectURL(url),60000);}catch(e){alert('Local file open nahi hui: '+(e.message||e));}};
+            const badge=document.createElement('span');
+            const isLocal=!!file.localKey||file.storageType==='local-device';
+            badge.textContent=isLocal?'📍 Device':'☁️ Cloud';
+            badge.title=isLocal?'Saved in this browser Device Vault (sync to Cloud when Storage rules/Auth are active)':'Stored in Firebase Cloud Storage';
+            badge.style.cssText='font-size:.66rem;padding:1px 6px;border-radius:999px;font-weight:700;border:1px solid '+(isLocal?'rgba(251,191,36,.45);color:#fbbf24;background:rgba(251,191,36,.1);':'rgba(16,185,129,.45);color:#34d399;background:rgba(16,185,129,.1);');
+            const ocrBtn=document.createElement('button');
+            ocrBtn.type='button';ocrBtn.textContent='🔍 OCR';ocrBtn.title='Verify document with automated OCR';ocrBtn.className='btn-quick';
+            ocrBtn.style.cssText='padding:2px 6px;font-size:.68rem;background:rgba(56,189,248,.16);color:#7dd3fc;border:1px solid rgba(56,189,248,.4);';
+            ocrBtn.onclick=()=>{if(window.hafNext&&typeof window.hafNext.verifyAttachment==='function')window.hafNext.verifyAttachment(file,name);else alert('OCR module abhi load ho raha hai.');};
             const remove=document.createElement('button'); remove.type='button'; remove.textContent='✕'; remove.title='Remove uploaded file'; remove.className='btn-quick';
             remove.onclick=async()=>{if(!confirm('Is file ko checklist se remove karein?'))return;const id=document.getElementById('docTrackerLead').value;const current=getLeadScopedList().find(x=>x.docId===id);if(!current)return;const docs=(current.documents||[]).map(d=>d.name===name?{...d,attachments:(d.attachments||[]).filter((_,i)=>i!==index)}:d);try{await leadsCollection.doc(id).update({documents:docs});if(file.localKey)await deleteLocalDocument(file.localKey);if(file.path){try{const storage=file.bucket?firebase.app().storage('gs://'+file.bucket):firebase.storage();await storage.ref().child(file.path).delete();}catch(storageError){console.warn('Cloud file delete failed:',storageError);alert('File reference remove ho gaya, lekin Storage file delete nahi hui. Firebase Storage permission check karein.');}}writeLocalDocumentMeta(id,docs);current.documents=docs;loadDocumentChecklist();}catch(e){alert('File reference remove nahi hua: '+(e.message||e));}};
-            item.append(link,remove);wrap.appendChild(item);
+            item.append(badge,link,ocrBtn);
+            if(isLocal){
+                const syncBtn=document.createElement('button');
+                syncBtn.type='button';syncBtn.textContent='☁️ Sync';syncBtn.title='Retry upload to Firebase Cloud Storage';syncBtn.className='btn-quick';
+                syncBtn.style.cssText='padding:2px 6px;font-size:.68rem;background:rgba(212,175,55,.16);color:#f5d061;border:1px solid rgba(212,175,55,.4);';
+                syncBtn.onclick=()=>{if(window.hafNext&&typeof window.hafNext.retryLocalAttachmentToCloud==='function')window.hafNext.retryLocalAttachmentToCloud(file,name,index);};
+                item.appendChild(syncBtn);
+            }
+            item.appendChild(remove);wrap.appendChild(item);
         }); row.appendChild(wrap);
     }
     window.uploadChecklistFiles=async function(input,name,statusEl){
@@ -4711,16 +4738,52 @@
                 uploaded.length=0;
             }
             const cloudMessage=String(cloudFailure&&cloudFailure.message||'Firebase Storage upload error');
-            console.error('Cloud document upload rejected; local fallback intentionally skipped for customer documents:',cloudFailure);
-            const userMessage=/storage\/unauthorized|unauthorized|permission/i.test(cloudMessage)
-                ? 'Firebase Storage permission denied. Customer document device par save nahi kiya gaya. Admin ko Storage Rules + Firebase Authentication setup verify karna hoga.'
-                : 'Cloud upload fail hua. Customer document device par save nahi kiya gaya; network, bucket aur Storage Rules check karke retry karein.';
-            setStatus('❌ '+userMessage+' Details: '+cloudMessage.slice(0,180),'#f87171');
-            alert('❌ '+userMessage+'\n\nDetails: '+cloudMessage.slice(0,240));
+            const isAuthErr=/storage\/unauthorized|unauthorized|permission/i.test(cloudMessage);
+            const hasFirebaseAuthUser=!!(window.firebase&&firebase.auth&&firebase.auth().currentUser);
+            const rootCause=isAuthErr
+                ? (hasFirebaseAuthUser
+                    ? 'Firebase Storage rules do not allow path customer-documents/' + safeSegment(tenantId) + '/... yet.'
+                    : 'Firebase Auth user is signed out (Storage Rules block unauthenticated uploads).')
+                : 'Cloud upload failed: '+cloudMessage.slice(0,180);
+            console.error('Cloud document upload denied:',cloudFailure);
+            if(statusEl){
+                statusEl.textContent='';
+                const msgSpan=document.createElement('span');
+                msgSpan.style.color='#fbbf24';
+                msgSpan.textContent='⚠️ '+rootCause+' ';
+                const vaultBtn=document.createElement('button');
+                vaultBtn.type='button';
+                vaultBtn.className='btn-quick';
+                vaultBtn.style.cssText='margin-left:6px;background:#0f766e;color:#fff;font-weight:700;padding:3px 9px;';
+                vaultBtn.textContent='💾 Save in Device Vault Now';
+                vaultBtn.onclick=async()=>{
+                    vaultBtn.disabled=true;
+                    vaultBtn.textContent='Saving…';
+                    try{
+                        await saveLocalFallback(cloudMessage);
+                        // Also persist metadata reference safely in Firestore if allowed
+                        try{
+                            const docsNow=Array.isArray(lead.documents)?lead.documents:[];
+                            await leadsCollection.doc(leadId).update({documents:docsNow});
+                        }catch(metaErr){console.warn('Metadata sync skipped:',metaErr);}
+                    }catch(saveErr){
+                        setStatus('❌ Device Vault save failed: '+(saveErr&&saveErr.message||saveErr),'#f87171');
+                    }
+                };
+                const fixBtn=document.createElement('button');
+                fixBtn.type='button';
+                fixBtn.className='btn-quick';
+                fixBtn.style.cssText='margin-left:6px;background:#38bdf8;color:#082f49;font-weight:700;padding:3px 9px;';
+                fixBtn.textContent='🔧 Fix Cloud Setup';
+                fixBtn.onclick=()=>{closeDocumentTracker();if(typeof window.switchView==='function')window.switchView('automation');};
+                statusEl.append(msgSpan,vaultBtn,fixBtn);
+            }
+            if(window.hafNext&&typeof window.hafNext.showUploadDiagnosticsBanner==='function'){
+                window.hafNext.showUploadDiagnosticsBanner(rootCause,safeSegment(tenantId));
+            }
         }catch(error){
             console.error('Document upload failed:',error);
             setStatus('❌ Upload/save failed: '+(error&&error.message||error),'#f87171');
-            alert('❌ Document save nahi hua. '+(error&&error.message||error)+'\nBrowser storage space aur permissions check karein.');
         }finally{setBusy(false);input.value='';}
     };
     // File sharing is deliberately two-step: prepare/download bytes first, then
@@ -5627,7 +5690,7 @@
         }
     }, 60000);
 
-    // Expose a minimal clean bridge for the modular crm-upgrades.js layer.
+    // Expose a minimal clean bridge for the modular crm-upgrades.js and next-level.js layers.
     window.hafCore = {
         getLeadScopedList,
         getCurrentSessionUser,
@@ -5635,6 +5698,11 @@
         getStoredDealers,
         getInspectingTenantId: () => inspectingTenantId,
         getLeadsCollection: () => leadsCollection,
+        getFirebaseConfig: () => ({ ...firebaseConfig }),
+        getAdminAuthToken: () => adminAuthToken,
+        getLocalDocument,
+        writeLocalDocumentMeta,
+        loadDocumentChecklist,
         downloadManagementCsv,
         formatINR,
         escapeHtml,
