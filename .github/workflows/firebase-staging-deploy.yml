@@ -8,7 +8,7 @@ permissions:
 
 jobs:
   deploy-staging:
-    name: Deploy Firebase rules and functions to staging
+    name: Deploy Firebase security rules to staging
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: staging
@@ -56,8 +56,8 @@ jobs:
       - name: Install Firebase CLI
         run: npm install --global firebase-tools
 
-      - name: Deploy Firebase staging rules and functions
-        run: firebase deploy --only firestore:rules,storage,functions --project heritage-crm-staging --config firebase/firebase.json --non-interactive
+      - name: Deploy Firebase staging Firestore and Storage rules
+        run: firebase deploy --only firestore:rules,storage --project heritage-crm-staging --config firebase/firebase.json --non-interactive
 
       - name: Remove temporary service account file
         if: always()
