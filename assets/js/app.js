@@ -693,6 +693,12 @@
         };
 
         try {
+            // Establish Firebase Authentication before tenant/staff Firestore reads.
+            const authenticateLegacy = firebase.functions('asia-south1').httpsCallable('authenticateLegacyCrmUser');
+            const authResult = await authenticateLegacy({ loginId: uid, password: pass });
+            if (!authResult.data || !authResult.data.token) throw new Error('Authentication bridge returned no token.');
+            await firebase.auth().signInWithCustomToken(authResult.data.token);
+
             // Tenant login: read directly from Firestore so a stale tenantsCache
             // can never prevent a valid login.
             let snapshot = await tenantsCollection
