@@ -14,12 +14,12 @@
     }
 
     const firebaseConfig = {
-        apiKey: "AIzaSyACLaRm5yH301JVqlvl8KYglANOc3uh6w",
-        authDomain: "heritage-crm-f179a.firebaseapp.com",
-        projectId: "heritage-crm-f179a",
-        storageBucket: "heritage-crm-f179a.firebasestorage.app",
-        messagingSenderId: "434634669830",
-        appId: "1:434634669830:web:afa939caa85df772066887"
+        apiKey: "AIzaSyDwr9FghZyJPHi1LOStK0iXSmjFMIUG6rvg",
+        authDomain: "heritage-crm-staging.firebaseapp.com",
+        projectId: "heritage-crm-staging",
+        storageBucket: "heritage-crm-staging.firebasestorage.app",
+        messagingSenderId: "396389940454",
+        appId: "1:396389940454:web:6e4d3d5b3dcc97c9ac8f27"
     };
 
     firebase.initializeApp(firebaseConfig);
