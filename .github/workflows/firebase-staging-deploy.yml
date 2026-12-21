@@ -1,0 +1,64 @@
+name: Firebase Staging Deploy
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deploy-staging:
+    name: Deploy Firebase rules and functions to staging
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: staging
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Validate Firebase configuration
+        run: |
+          test -f firebase/firebase.json
+          test -f firebase/firestore.rules
+          test -f firebase/storage.rules
+          test -f functions/package.json
+          test -f functions/index.js
+          node --check functions/index.js
+          node -e "const c=require('./firebase/firebase.json'); if(!c.firestore?.rules || !c.storage?.rules || !c.functions?.length) process.exit(1); console.log('Firebase config structure OK')"
+
+      - name: Authenticate Firebase service account
+        env:
+          FIREBASE_SERVICE_ACCOUNT_STAGING: ${{ secrets.FIREBASE_SERVICE_ACCOUNT_STAGING }}
+        run: |
+          if [ -z "$FIREBASE_SERVICE_ACCOUNT_STAGING" ]; then
+            echo "::error::FIREBASE_SERVICE_ACCOUNT_STAGING is missing from the staging environment."
+            exit 1
+          fi
+          printf '%s' "$FIREBASE_SERVICE_ACCOUNT_STAGING" > "$RUNNER_TEMP/firebase-service-account.json"
+          node -e "const fs=require('fs'); const j=JSON.parse(fs.readFileSync(process.env.RUNNER_TEMP+'/firebase-service-account.json','utf8')); if(!j.project_id || !j.client_email || !j.private_key) throw new Error('Service account JSON is missing required fields'); console.log('Service account JSON validated for project:',j.project_id)"
+          echo "GOOGLE_APPLICATION_CREDENTIALS=$RUNNER_TEMP/firebase-service-account.json" >> "$GITHUB_ENV"
+
+      - name: Verify staging project identity
+        env:
+          EXPECTED_FIREBASE_PROJECT: heritage-crm-staging
+        run: |
+          ACTUAL_PROJECT="$(node -e "const j=require(process.env.GOOGLE_APPLICATION_CREDENTIALS); process.stdout.write(j.project_id)")"
+          if [ "$ACTUAL_PROJECT" != "$EXPECTED_FIREBASE_PROJECT" ]; then
+            echo "::error::Service account project mismatch. Expected $EXPECTED_FIREBASE_PROJECT, got $ACTUAL_PROJECT. No deployment performed."
+            exit 1
+          fi
+
+      - name: Install Firebase CLI
+        run: npm install --global firebase-tools
+
+      - name: Deploy Firebase staging rules and functions
+        run: firebase deploy --only firestore:rules,storage,functions --project heritage-crm-staging --config firebase/firebase.json --non-interactive
+
+      - name: Remove temporary service account file
+        if: always()
+        run: rm -f "$RUNNER_TEMP/firebase-service-account.json"
