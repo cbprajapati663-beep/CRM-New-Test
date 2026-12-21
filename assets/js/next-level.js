@@ -57,7 +57,7 @@
             user,
             tenantId: rawTenant,
             tenantSlug: toTenantSlug(rawTenant || 'heritage_auto_finance'),
-            bucket: String((typeof c.getFirebaseConfig === 'function' && c.getFirebaseConfig().storageBucket) || 'heritage-crm-f179a.firebasestorage.app')
+            bucket: String((typeof c.getFirebaseConfig === 'function' && c.getFirebaseConfig().storageBucket) || '')
         };
     }
 
