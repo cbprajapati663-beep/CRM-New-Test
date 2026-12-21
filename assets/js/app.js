@@ -143,21 +143,14 @@
     }
 
     async function refreshAdminAuthStatus() {
-        try {
-            const headers = adminAuthToken ? { Authorization: 'Bearer ' + adminAuthToken } : {};
-            const res = await fetch('/api/admin/status', { headers });
-            if (!res.ok) throw new Error('status check failed');
-            const data = await res.json();
-            adminAuthStatus = {
-                configured: Boolean(data.configured),
-                envManaged: Boolean(data.envManaged),
-                resetEnabled: Boolean(data.resetEnabled),
-                loaded: true
-            };
-        } catch (error) {
-            console.warn('Admin auth status unavailable:', error);
-            adminAuthStatus.loaded = false;
-        }
+        // GitHub Pages has no /api server. Admin credentials are managed only
+        // through Firebase Secret Manager; the callable verifies them server-side.
+        adminAuthStatus = {
+            configured: true,
+            envManaged: true,
+            resetEnabled: false,
+            loaded: true
+        };
         updateAdminSetupUI();
     }
 
@@ -574,55 +567,23 @@
                 return;
             }
 
-            if (!adminAuthStatus.loaded) {
-                await refreshAdminAuthStatus();
-            }
-
-            const needsSetup = adminAuthStatus.loaded && !adminAuthStatus.configured;
-            if (needsSetup) {
-                const confirmEl = document.getElementById('loginConfirmPassword');
-                const confirmPass = confirmEl ? confirmEl.value.trim() : '';
-                if (!staffPasswordIsStrong(pass)) {
-                    if (loginError) {
-                        loginError.textContent = 'Master password must be at least 8 characters and include both a letter and a number.';
-                        loginError.style.display = 'block';
-                    }
-                    return;
-                }
-                if (pass !== confirmPass) {
-                    if (loginError) {
-                        loginError.textContent = 'Password and confirm password do not match.';
-                        loginError.style.display = 'block';
-                    }
-                    return;
-                }
-            }
-
+            await refreshAdminAuthStatus();
             const oldTextAdmin = btn ? btn.textContent : '';
             if (btn) {
                 btn.disabled = true;
-                btn.textContent = needsSetup ? 'Saving...' : 'Verifying...';
+                btn.textContent = 'Verifying...';
             }
 
             try {
-                const endpoint = needsSetup ? '/api/admin/setup' : '/api/admin/login';
-                const res = await fetch(endpoint, {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ password: pass })
-                });
-                const payload = await res.json().catch(() => ({}));
-                if (!res.ok || !payload.token) {
-                    if (res.status === 409) await refreshAdminAuthStatus();
-                    if (loginError) {
-                        loginError.textContent = payload.error || 'Invalid admin password.';
-                        loginError.style.display = 'block';
-                    }
-                    return;
+                const authenticateAdmin = firebase.functions('asia-south1').httpsCallable('authenticateItMaster');
+                const authResult = await authenticateAdmin({ password: pass });
+                if (!authResult.data || !authResult.data.token) {
+                    throw new Error('Admin authentication bridge returned no token.');
                 }
-
-                adminAuthToken = payload.token;
+                await firebase.auth().signInWithCustomToken(authResult.data.token);
+                adminAuthToken = authResult.data.token;
                 adminAuthStatus.configured = true;
+                adminAuthStatus.envManaged = true;
                 adminAuthStatus.loaded = true;
                 if (loginError) loginError.style.display = 'none';
                 const overlay = document.getElementById('authOverlay');
@@ -639,7 +600,7 @@
             } catch (error) {
                 console.error('Admin login error:', error);
                 if (loginError) {
-                    loginError.textContent = 'Admin authentication service unreachable. Please retry.';
+                    loginError.textContent = 'Invalid admin password or authentication service unavailable.';
                     loginError.style.display = 'block';
                 }
                 return;
