@@ -1,15 +1,15 @@
 (function () {
   'use strict';
-  const firebaseConfig = {
-    apiKey: "AIzaSyACLaRm5yH301JVqlvl8KYglANOc3uh6w",
-    authDomain: "heritage-crm-f179a.firebaseapp.com",
-    projectId: "heritage-crm-f179a",
-    storageBucket: "heritage-crm-f179a.firebasestorage.app",
-    messagingSenderId: "434634669830",
-    appId: "1:434634669830:web:afa939caa85df772066887"
-  };
-  // Keep the app's existing Firebase configuration in sync before using this entry point.
-  firebase.initializeApp(firebaseConfig);
+  const firebaseConfig = window.HAF_STAGING_FIREBASE_CONFIG;
+  if (!firebaseConfig || firebaseConfig.projectId !== 'heritage-crm-staging') {
+    const errorBox = document.getElementById('loginError');
+    if (errorBox) {
+      errorBox.textContent = 'Staging Firebase configuration is missing or invalid. Please contact support.';
+      errorBox.style.display = 'block';
+    }
+    return;
+  }
+  if (!firebase.apps || !firebase.apps.length) firebase.initializeApp(firebaseConfig);
   const tenants = firebase.firestore().collection('tenants');
   const form = document.getElementById('clientLoginForm');
   const button = document.getElementById('loginSubmit');
