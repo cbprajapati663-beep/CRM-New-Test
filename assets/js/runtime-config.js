@@ -95,7 +95,6 @@
         apiBaseUrl: apiBaseUrl,
         defaultRenderApiUrl: DEFAULT_RENDER_API_URL,
         isCrossOriginApi: Boolean(apiBaseUrl),
-        firebaseProdProjectId: 'heritage-crm-f179a',
         firebaseStagingProjectId: 'heritage-crm-staging'
     };
     window.hafApiUrl = apiUrl;
