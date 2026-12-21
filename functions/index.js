@@ -22,6 +22,7 @@ const db = admin.firestore();
 const WHATSAPP_ACCESS_TOKEN = defineSecret('WHATSAPP_ACCESS_TOKEN');
 const WHATSAPP_PHONE_NUMBER_ID = defineSecret('WHATSAPP_PHONE_NUMBER_ID');
 const LENDER_WEBHOOK_SECRET = defineSecret('LENDER_WEBHOOK_SECRET');
+const ADMIN_MASTER_PASSWORD = defineSecret('ADMIN_MASTER_PASSWORD');
 
 function toTenantSlug(value) {
   return String(value || 'unknown').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
@@ -69,6 +70,113 @@ async function dispatchWhatsAppText({ token, phoneNumberId, to, body }) {
   }
   return data;
 }
+
+
+function safeHexEqual(a, b) {
+  const left = Buffer.from(String(a || ''), 'hex');
+  const right = Buffer.from(String(b || ''), 'hex');
+  return left.length > 0 && left.length === right.length && crypto.timingSafeEqual(left, right);
+}
+
+async function verifyLegacyPassword(password, record) {
+  if (!record || typeof password !== 'string' || !password) return false;
+  if (record.passwordHash && record.salt) {
+    const actual = await new Promise((resolve, reject) => {
+      crypto.pbkdf2(password, Buffer.from(String(record.salt), 'hex'), 120000, 32, 'sha256',
+        (err, key) => err ? reject(err) : resolve(key.toString('hex')));
+    });
+    return safeHexEqual(actual, record.passwordHash);
+  }
+  // Legacy plaintext tenant passwords remain supported only during migration.
+  if (typeof record.password === 'string' && record.password.length) {
+    const a = Buffer.from(record.password);
+    const b = Buffer.from(password);
+    return a.length === b.length && a.length > 0 && crypto.timingSafeEqual(a, b);
+  }
+  return false;
+}
+
+// Legacy Tenant ID / Staff Login ID bridge. Returns a Firebase custom token;
+// it never returns password hashes or stored credentials to the browser.
+exports.authenticateLegacyCrmUser = onCall({ region: 'asia-south1' }, async (request) => {
+  const loginId = String(request.data?.loginId || '').trim().toLowerCase();
+  const password = request.data?.password;
+  if (!loginId || typeof password !== 'string' || !password) {
+    throw new HttpsError('invalid-argument', 'Login ID and password are required.');
+  }
+  if (loginId.length > 160 || password.length > 256) {
+    throw new HttpsError('invalid-argument', 'Invalid credentials.');
+  }
+
+  const tenantSnap = await db.collection('tenants').where('tenantId', '==', loginId).limit(1).get();
+  if (!tenantSnap.empty) {
+    const tenantDoc = tenantSnap.docs[0];
+    const tenant = tenantDoc.data() || {};
+    if (!await verifyLegacyPassword(password, tenant)) {
+      throw new HttpsError('unauthenticated', 'Invalid credentials.');
+    }
+    if (String(tenant.status || '').toLowerCase() === 'suspended') {
+      throw new HttpsError('permission-denied', 'Tenant account is suspended.');
+    }
+    const tenantId = String(tenant.tenantId || tenantDoc.id);
+    const tenantSlug = toTenantSlug(tenant.loginId || tenant.tenantId || tenantDoc.id);
+    const uid = String(tenant.authUid || ('tenant_' + tenantDoc.id)).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128);
+    const user = await admin.auth().getUser(uid).catch(async (err) => {
+      if (err.code !== 'auth/user-not-found') throw err;
+      return admin.auth().createUser({ uid, displayName: String(tenant.agencyName || tenantId).slice(0, 100) });
+    });
+    await admin.auth().setCustomUserClaims(user.uid, { role: 'tenant_admin', tenantId, tenantSlug });
+    const token = await admin.auth().createCustomToken(user.uid, { role: 'tenant_admin', tenantId, tenantSlug });
+    return { token, role: 'tenant_admin', tenantId, tenantSlug };
+  }
+
+  const staffSnap = await db.collection('staffAccounts').where('loginId', '==', loginId).limit(2).get();
+  if (staffSnap.empty || staffSnap.size !== 1) throw new HttpsError('unauthenticated', 'Invalid credentials.');
+  const staffDoc = staffSnap.docs[0];
+  const staff = staffDoc.data() || {};
+  if (staff.status === 'Inactive' || staff.deleted === true || !await verifyLegacyPassword(password, staff)) {
+    throw new HttpsError('unauthenticated', 'Invalid credentials.');
+  }
+  const tenantId = String(staff.tenantId || '').trim();
+  if (!tenantId) throw new HttpsError('permission-denied', 'Staff tenant is not configured.');
+  const tenantSnap2 = await db.collection('tenants').where('tenantId', '==', tenantId).limit(1).get();
+  if (tenantSnap2.empty || String(tenantSnap2.docs[0].data()?.status || '').toLowerCase() === 'suspended') {
+    throw new HttpsError('permission-denied', 'Tenant account is unavailable.');
+  }
+  const tenant = tenantSnap2.docs[0].data() || {};
+  const tenantSlug = toTenantSlug(tenant.tenantId || tenantId);
+  const uid = String(staff.authUid || ('staff_' + staffDoc.id)).replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 128);
+  const user = await admin.auth().getUser(uid).catch(async (err) => {
+    if (err.code !== 'auth/user-not-found') throw err;
+    return admin.auth().createUser({ uid, displayName: String(staff.name || staff.loginId || uid).slice(0, 100) });
+  });
+  await admin.auth().setCustomUserClaims(user.uid, { role: 'staff', tenantId, tenantSlug });
+  const token = await admin.auth().createCustomToken(user.uid, { role: 'staff', tenantId, tenantSlug });
+  return { token, role: 'staff', tenantId, tenantSlug };
+});
+
+// IT Master password check stays server-side. Configure ADMIN_MASTER_PASSWORD
+// with Firebase Secret Manager before enabling this endpoint in the UI.
+exports.authenticateItMaster = onCall({ region: 'asia-south1', secrets: [ADMIN_MASTER_PASSWORD] }, async (request) => {
+  const supplied = request.data?.password;
+  const expected = ADMIN_MASTER_PASSWORD.value();
+  if (typeof supplied !== 'string' || !expected || supplied.length > 256) {
+    throw new HttpsError('unauthenticated', 'Invalid admin credentials.');
+  }
+  const a = Buffer.from(supplied);
+  const b = Buffer.from(expected);
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    throw new HttpsError('unauthenticated', 'Invalid admin credentials.');
+  }
+  const uid = 'heritage_it_master_admin';
+  const user = await admin.auth().getUser(uid).catch(async (err) => {
+    if (err.code !== 'auth/user-not-found') throw err;
+    return admin.auth().createUser({ uid, displayName: 'Heritage IT Master Admin' });
+  });
+  await admin.auth().setCustomUserClaims(user.uid, { role: 'superadmin', tenantId: 'admin', tenantSlug: 'admin' });
+  const token = await admin.auth().createCustomToken(user.uid, { role: 'superadmin', tenantId: 'admin', tenantSlug: 'admin' });
+  return { token, role: 'superadmin', tenantId: 'admin', tenantSlug: 'admin' };
+});
 
 // 1. Automated 9:00 AM IST Daily Follow-up Reminder Job
 exports.dailyFollowupReminder = onSchedule(
