@@ -145,6 +145,24 @@ exports.sendWhatsAppMessage = onCall(
     const { to, message, leadId } = request.data || {};
     if (!to || !message) throw new HttpsError('invalid-argument', 'Phone number and message are required.');
 
+    let leadRef = null;
+    if (leadId !== undefined && leadId !== null && String(leadId).trim()) {
+      if (typeof leadId !== 'string') {
+        throw new HttpsError('invalid-argument', 'leadId must be a string.');
+      }
+      leadRef = db.collection('leads').doc(leadId);
+      const leadSnap = await leadRef.get();
+      if (!leadSnap.exists) {
+        throw new HttpsError('not-found', 'Lead not found.');
+      }
+      const leadTenantId = String(leadSnap.data()?.tenantId || '');
+      const callerTenantId = String(request.auth.token.tenantId || '');
+      const callerTenantSlug = String(request.auth.token.tenantSlug || '');
+      if (role !== 'superadmin' && leadTenantId !== callerTenantId && leadTenantId !== callerTenantSlug) {
+        throw new HttpsError('permission-denied', 'Cannot send a message for a lead outside your tenant.');
+      }
+    }
+
     const token = WHATSAPP_ACCESS_TOKEN.value();
     const phoneNumberId = WHATSAPP_PHONE_NUMBER_ID.value();
     if (!token || !phoneNumberId) {
@@ -152,20 +170,13 @@ exports.sendWhatsAppMessage = onCall(
     }
 
     const result = await dispatchWhatsAppText({ token, phoneNumberId, to, body: message });
-    if (leadId && typeof leadId === 'string') {
-      const leadRef = db.collection('leads').doc(leadId);
-      const leadSnap = await leadRef.get();
-      if (leadSnap.exists) {
-        const tenantId = String(leadSnap.data()?.tenantId || '');
-        if (role === 'superadmin' || tenantId === request.auth.token.tenantId || tenantId === request.auth.token.tenantSlug) {
-          await leadRef.collection('activity').add({
-            type: 'whatsapp_cloud_sent',
-            by: request.auth.uid,
-            messageId: result?.messages?.[0]?.id || '',
-            createdAt: admin.firestore.FieldValue.serverTimestamp()
-          });
-        }
-      }
+    if (leadRef) {
+      await leadRef.collection('activity').add({
+        type: 'whatsapp_cloud_sent',
+        by: request.auth.uid,
+        messageId: result?.messages?.[0]?.id || '',
+        createdAt: admin.firestore.FieldValue.serverTimestamp()
+      });
     }
     return { ok: true, messageId: result?.messages?.[0]?.id || null };
   }
@@ -257,9 +268,21 @@ exports.lenderWebhookReceiver = onRequest(
       return;
     }
 
+    const leadRef = db.collection('leads').doc(String(leadId));
+    const leadSnap = await leadRef.get();
+    if (!leadSnap.exists) {
+      res.status(404).json({ error: 'Lead not found.' });
+      return;
+    }
+    const actualTenantId = String(leadSnap.data()?.tenantId || '');
+    if (!tenantId || String(tenantId) !== actualTenantId) {
+      res.status(403).json({ error: 'Webhook tenant does not match the lead tenant.' });
+      return;
+    }
+
     const eventRef = await db.collection('lenderWebhookEvents').add({
       leadId: String(leadId),
-      tenantId: String(tenantId || ''),
+      tenantId: actualTenantId,
       lenderName: String(lenderName || ''),
       status: String(status),
       approvedAmount: Number(approvedAmount) || 0,
@@ -268,8 +291,6 @@ exports.lenderWebhookReceiver = onRequest(
       receivedAt: admin.firestore.FieldValue.serverTimestamp()
     });
 
-    const leadRef = db.collection('leads').doc(String(leadId));
-    const leadSnap = await leadRef.get();
     if (leadSnap.exists) {
       const updates = { updatedAt: admin.firestore.FieldValue.serverTimestamp() };
       if (status !== 'Query Raised') updates.status = String(status);
