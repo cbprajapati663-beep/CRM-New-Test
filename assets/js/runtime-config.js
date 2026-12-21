@@ -9,7 +9,7 @@
 (function () {
     'use strict';
 
-    var DEFAULT_RENDER_API_URL = 'https://heritage-crm-new-test-api.onrender.com';
+    var DEFAULT_RENDER_API_URL = 'https://heritage-crm-staging-api.onrender.com';
 
     function normalizeBaseUrl(raw) {
         var val = String(raw || '').trim();
