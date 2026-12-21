@@ -5,8 +5,8 @@
  *   node scripts/migrate-firebase-auth-claims.mjs --dry-run
  *   node scripts/migrate-firebase-auth-claims.mjs --apply --project heritage-crm-staging
  *
- * Note: Existing tenants/staff without email addresses will be assigned a synthetic
- * internal auth email (<slug>@crm.heritage.local) only if --apply is passed.
+ * Safety: accounts without a real email are reported and skipped. No synthetic
+ * login identities are created. Run --dry-run first and review the report.
  */
 
 import admin from 'firebase-admin';
@@ -38,10 +38,14 @@ async function run() {
     const t = doc.data() || {};
     const tenantId = doc.id;
     const tenantSlug = toSlug(t.loginId || t.tenantId || tenantId);
-    const email = String(t.email || `${tenantSlug}@crm.heritage.local`).trim().toLowerCase();
+    const email = String(t.email || '').trim().toLowerCase();
     const claims = { role: 'tenant_admin', tenantId, tenantSlug };
 
-    console.log(`- Tenant ${tenantId} -> email=${email} claims=${JSON.stringify(claims)}`);
+    console.log(`- Tenant ${tenantId} -> realEmailPresent=${Boolean(email)} claims=${JSON.stringify(claims)}`);
+    if (!email) {
+      console.warn(`  SKIP: tenant ${tenantId} has no real email; manual account mapping required.`);
+      continue;
+    }
     if (!apply) continue;
 
     let user;
@@ -62,9 +66,13 @@ async function run() {
     const tenantId = String(s.tenantId || '').trim();
     if (!tenantId) continue;
     const tenantSlug = toSlug(tenantId);
-    const email = String(s.email || `${toSlug(s.loginId || doc.id)}@${tenantSlug}.heritage.local`).trim().toLowerCase();
+    const email = String(s.email || '').trim().toLowerCase();
     const claims = { role: 'staff', tenantId, tenantSlug };
-    console.log(`- Staff ${doc.id} -> email=${email} claims=${JSON.stringify(claims)}`);
+    console.log(`- Staff ${doc.id} -> realEmailPresent=${Boolean(email)} claims=${JSON.stringify(claims)}`);
+    if (!email) {
+      console.warn(`  SKIP: staff account ${doc.id} has no real email; manual account mapping required.`);
+      continue;
+    }
     if (!apply) continue;
 
     let user;
