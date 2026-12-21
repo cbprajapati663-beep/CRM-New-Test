@@ -129,26 +129,386 @@ function createAdminSession() {
   return token;
 }
 
-// Restrict cross-origin API calls to same-origin when Origin header is present.
+// --- Allowlisted CORS & Origin guard (supports GitHub Pages -> Render API) ---
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://crm.heritageautofinance.in',
+  'https://cbprajapati663-beep.github.io'
+];
+
+function getAllowedOriginsSet() {
+  const configured = String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const set = new Set();
+  for (const raw of [...DEFAULT_ALLOWED_ORIGINS, ...configured]) {
+    try {
+      const parsed = new URL(raw);
+      if (parsed.protocol === 'https:' || parsed.protocol === 'http:') {
+        set.add(parsed.origin);
+      }
+    } catch {}
+  }
+  return set;
+}
+
+function isOriginAllowed(req, originHeader) {
+  if (!originHeader) return { allowed: true, origin: '' };
+  let parsed;
+  try {
+    parsed = new URL(originHeader);
+  } catch {
+    return { allowed: false, origin: '' };
+  }
+  const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
+  if (expectedHost && parsed.host === expectedHost) {
+    return { allowed: true, origin: parsed.origin };
+  }
+  const allowlist = getAllowedOriginsSet();
+  if (allowlist.has(parsed.origin)) {
+    return { allowed: true, origin: parsed.origin };
+  }
+  return { allowed: false, origin: '' };
+}
+
+// --- Zero-Dependency Firebase Spark-Compatible Service Account Bridge ---
+// Uses Node.js built-in crypto (RS256 JWT) for Google OAuth2 access tokens,
+// Firestore REST queries, and Firebase Auth Custom Tokens (NO Cloud Functions, NO Blaze plan required).
+const STAFF_PBKDF2_ITERATIONS = 120000;
+const USER_SESSION_TTL_MS = 30 * 60 * 1000;
+const USER_IDLE_TTL_MS = 5 * 60 * 1000;
+const userSessions = new Map(); // token -> { role, tenantId, tenantSlug, staffId, staffAccountDocId, agencyName, createdAt, lastSeen }
+let cachedServiceAccount = undefined;
+let cachedGoogleAccessToken = { token: '', expiresAt: 0 };
+
+function base64UrlEncode(input) {
+  const buf = Buffer.isBuffer(input) ? input : Buffer.from(String(input), 'utf8');
+  return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function toTenantSlugServer(val) {
+  return String(val || 'unknown').trim().replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 100);
+}
+
+function getFirebaseServiceAccount() {
+  if (cachedServiceAccount !== undefined) return cachedServiceAccount;
+  const raw = String(process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
+  if (!raw) {
+    cachedServiceAccount = null;
+    return null;
+  }
+  try {
+    const parsed = JSON.parse(raw);
+    if (!parsed.client_email || !parsed.private_key || !parsed.project_id) {
+      cachedServiceAccount = null;
+      return null;
+    }
+    parsed.private_key = String(parsed.private_key).replace(/\\n/g, '\n');
+    cachedServiceAccount = parsed;
+    return parsed;
+  } catch (err) {
+    console.error('Invalid FIREBASE_SERVICE_ACCOUNT_JSON:', err.message);
+    cachedServiceAccount = null;
+    return null;
+  }
+}
+
+function signServiceAccountJwt(sa, payload) {
+  const headerB64 = base64UrlEncode(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+  const payloadB64 = base64UrlEncode(JSON.stringify(payload));
+  const signingInput = `${headerB64}.${payloadB64}`;
+  const signer = crypto.createSign('RSA-SHA256');
+  signer.update(signingInput);
+  signer.end();
+  const sigB64 = base64UrlEncode(signer.sign(sa.private_key));
+  return `${signingInput}.${sigB64}`;
+}
+
+async function getGoogleAccessToken() {
+  const sa = getFirebaseServiceAccount();
+  if (!sa) return null;
+  if (cachedGoogleAccessToken.token && Date.now() < cachedGoogleAccessToken.expiresAt - 60000) {
+    return cachedGoogleAccessToken.token;
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const assertion = signServiceAccountJwt(sa, {
+    iss: sa.client_email,
+    scope: 'https://www.googleapis.com/auth/datastore',
+    aud: 'https://oauth2.googleapis.com/token',
+    iat: nowSec,
+    exp: nowSec + 3600
+  });
+  const resp = await fetch('https://oauth2.googleapis.com/token', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams({
+      grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+      assertion
+    })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok || !data.access_token) {
+    throw new Error(data.error_description || data.error || 'Failed to obtain Google OAuth2 access token.');
+  }
+  cachedGoogleAccessToken = {
+    token: data.access_token,
+    expiresAt: Date.now() + (Number(data.expires_in) || 3600) * 1000
+  };
+  return cachedGoogleAccessToken.token;
+}
+
+function mintFirebaseCustomToken(uid, claims) {
+  const sa = getFirebaseServiceAccount();
+  if (!sa) return null;
+  const nowSec = Math.floor(Date.now() / 1000);
+  return signServiceAccountJwt(sa, {
+    iss: sa.client_email,
+    sub: sa.client_email,
+    aud: 'https://identitytoolkit.googleapis.com/google.identity.identitytoolkit.v1.IdentityToolkit',
+    iat: nowSec,
+    exp: nowSec + 3600,
+    uid: String(uid).slice(0, 128),
+    claims: claims || {}
+  });
+}
+
+function firestoreValueToJs(v) {
+  if (!v || typeof v !== 'object') return undefined;
+  if ('nullValue' in v) return null;
+  if ('booleanValue' in v) return v.booleanValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('timestampValue' in v) return v.timestampValue;
+  if ('stringValue' in v) return v.stringValue;
+  if ('referenceValue' in v) return v.referenceValue;
+  if ('arrayValue' in v) return (v.arrayValue.values || []).map(firestoreValueToJs);
+  if ('mapValue' in v) {
+    const out = {};
+    for (const [k, val] of Object.entries(v.mapValue.fields || {})) {
+      out[k] = firestoreValueToJs(val);
+    }
+    return out;
+  }
+  return undefined;
+}
+
+function firestoreDocToObject(doc) {
+  const fullName = String(doc?.name || '');
+  const docId = fullName.split('/').pop() || '';
+  const data = { docId };
+  for (const [k, v] of Object.entries(doc?.fields || {})) {
+    data[k] = firestoreValueToJs(v);
+  }
+  return data;
+}
+
+function getFirestoreBaseUrl() {
+  const sa = getFirebaseServiceAccount();
+  const projectId = (sa && sa.project_id) || String(process.env.FIREBASE_PROJECT_ID || '').trim();
+  if (!projectId) return null;
+  return `https://firestore.googleapis.com/v1/projects/${encodeURIComponent(projectId)}/databases/(default)/documents`;
+}
+
+async function firestoreRunSingleFieldQuery(collectionId, fieldPath, value, limit = 1) {
+  const baseUrl = getFirestoreBaseUrl();
+  const token = await getGoogleAccessToken();
+  if (!baseUrl || !token) return [];
+  const resp = await fetch(`${baseUrl}:runQuery`, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({
+      structuredQuery: {
+        from: [{ collectionId }],
+        where: {
+          fieldFilter: {
+            field: { fieldPath },
+            op: 'EQUAL',
+            value: { stringValue: String(value) }
+          }
+        },
+        limit
+      }
+    })
+  });
+  const rows = await resp.json().catch(() => []);
+  if (!resp.ok) {
+    throw new Error(rows?.error?.message || `Firestore query failed (${resp.status})`);
+  }
+  return (Array.isArray(rows) ? rows : [])
+    .filter((r) => r && r.document)
+    .map((r) => firestoreDocToObject(r.document));
+}
+
+async function firestoreGetDoc(relativePath) {
+  const baseUrl = getFirestoreBaseUrl();
+  const token = await getGoogleAccessToken();
+  if (!baseUrl || !token) return null;
+  const resp = await fetch(`${baseUrl}/${relativePath}`, {
+    headers: { Authorization: `Bearer ${token}` }
+  });
+  if (resp.status === 404) return null;
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error?.message || `Firestore read failed (${resp.status})`);
+  return firestoreDocToObject(data);
+}
+
+async function firestorePatchFields(relativePath, fieldsMap, deleteFieldPaths = []) {
+  const baseUrl = getFirestoreBaseUrl();
+  const token = await getGoogleAccessToken();
+  if (!baseUrl || !token) throw new Error('Firestore service account not configured.');
+  const fieldPaths = [...Object.keys(fieldsMap || {}), ...deleteFieldPaths];
+  const qs = fieldPaths.map((p) => `updateMask.fieldPaths=${encodeURIComponent(p)}`).join('&');
+  const resp = await fetch(`${baseUrl}/${relativePath}?${qs}`, {
+    method: 'PATCH',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ fields: fieldsMap || {} })
+  });
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) throw new Error(data?.error?.message || `Firestore update failed (${resp.status})`);
+  return data;
+}
+
+function makePbkdf2HashServer(password, saltHex) {
+  const salt = saltHex ? Buffer.from(String(saltHex), 'hex') : crypto.randomBytes(16);
+  const hash = crypto.pbkdf2Sync(String(password), salt, STAFF_PBKDF2_ITERATIONS, 32, 'sha256');
+  return { hash: hash.toString('hex'), salt: salt.toString('hex') };
+}
+
+function verifyLegacyOrHashedPasswordServer(password, account) {
+  if (!account || typeof password !== 'string' || !password) return false;
+  if (account.passwordHash && account.salt) {
+    try {
+      const computed = makePbkdf2HashServer(password, account.salt);
+      const a = Buffer.from(computed.hash, 'hex');
+      const b = Buffer.from(String(account.passwordHash), 'hex');
+      if (a.length === 0 || a.length !== b.length) return false;
+      return crypto.timingSafeEqual(a, b);
+    } catch {
+      return false;
+    }
+  }
+  if (typeof account.password === 'string' && account.password.length > 0) {
+    return timingSafeMatch(password, account.password);
+  }
+  return false;
+}
+
+function pruneUserSessions() {
+  const now = Date.now();
+  for (const [token, s] of userSessions.entries()) {
+    if (now - s.createdAt > USER_SESSION_TTL_MS || now - s.lastSeen > USER_IDLE_TTL_MS) {
+      userSessions.delete(token);
+    }
+  }
+}
+
+function createUserSession(payload) {
+  pruneUserSessions();
+  const token = 'haf_' + crypto.randomBytes(32).toString('hex');
+  const now = Date.now();
+  const session = {
+    role: payload.role,
+    tenantId: String(payload.tenantId || '').trim().toLowerCase(),
+    tenantSlug: toTenantSlugServer(payload.tenantId || 'unknown'),
+    staffId: payload.staffId ? String(payload.staffId) : '',
+    staffAccountDocId: payload.staffAccountDocId ? String(payload.staffAccountDocId) : '',
+    agencyName: String(payload.agencyName || ''),
+    createdAt: now,
+    lastSeen: now
+  };
+  userSessions.set(token, session);
+  return { token, expiresAt: new Date(now + USER_SESSION_TTL_MS).toISOString(), session };
+}
+
+function resolveAnySession(req) {
+  pruneExpiredSessions();
+  pruneUserSessions();
+  const token = extractBearerToken(req);
+  if (!token) return null;
+  if (adminSessions.has(token)) {
+    const s = adminSessions.get(token);
+    s.lastSeen = Date.now();
+    return { kind: 'admin', role: 'superadmin', tenantId: '*', tenantSlug: '*', token };
+  }
+  if (userSessions.has(token)) {
+    const s = userSessions.get(token);
+    s.lastSeen = Date.now();
+    return { kind: 'user', ...s, token };
+  }
+  return null;
+}
+
+function requireAnyAuthenticatedSession(req, res, next) {
+  const resolved = resolveAnySession(req);
+  if (!resolved) {
+    return res.status(401).json({ error: 'Authentication required or session expired.' });
+  }
+  req.authSession = resolved;
+  next();
+}
+
+function requireProtectedOrFallback(req, res, next) {
+  const resolved = resolveAnySession(req);
+  if (resolved) {
+    req.authSession = resolved;
+    return next();
+  }
+  if (getFirebaseServiceAccount()) {
+    return res.status(401).json({ error: 'Valid session token required.' });
+  }
+  next();
+}
+
+function getLicenseDaysRemainingServer(tenant) {
+  const raw = tenant && (tenant.expiryDate || tenant.licenseExpiry);
+  if (!raw) return null;
+  const expiry = new Date(String(raw).length <= 10 ? `${raw}T23:59:59+05:30` : raw);
+  if (Number.isNaN(expiry.getTime())) return null;
+  return Math.floor((expiry.getTime() - Date.now()) / (24 * 60 * 60 * 1000));
+}
+
+function stripSensitiveFields(obj) {
+  const clean = { ...(obj || {}) };
+  delete clean.password;
+  delete clean.passwordHash;
+  delete clean.salt;
+  return clean;
+}
+
+// Restrict cross-origin API calls strictly to same-origin or allowlisted GitHub Pages origins.
 app.use('/api', (req, res, next) => {
   res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('Vary', 'Origin');
   const origin = req.headers.origin;
   if (origin) {
-    try {
-      const originHost = new URL(origin).host;
-      const expectedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim();
-      if (expectedHost && originHost !== expectedHost) {
-        return res.status(403).json({ error: 'Cross-origin request rejected.' });
-      }
-    } catch {
-      return res.status(403).json({ error: 'Invalid Origin header.' });
+    const check = isOriginAllowed(req, origin);
+    if (!check.allowed) {
+      return res.status(403).json({ error: 'Cross-origin request rejected.' });
     }
+    res.setHeader('Access-Control-Allow-Origin', check.origin);
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Webhook-Signature, X-Cron-Secret');
+    res.setHeader('Access-Control-Max-Age', '86400');
+  }
+  if (req.method === 'OPTIONS') {
+    return res.status(204).end();
   }
   next();
 });
 
 app.get('/api/health', (_req, res) => {
-  res.json({ ok: true, uptime: Math.floor(process.uptime()) });
+  res.json({
+    ok: true,
+    service: 'heritage-crm-api',
+    sparkCompatible: true,
+    uptime: Math.floor(process.uptime())
+  });
 });
 
 // --- Next-Level Automation, OCR & Lender Integration APIs ---
@@ -235,19 +595,247 @@ async function sendMetaWhatsAppText(to, bodyText) {
 }
 
 function requireAdminOrCron(req, res, next) {
-  pruneExpiredSessions();
-  const token = extractBearerToken(req);
-  if (token && adminSessions.has(token)) {
-    adminSessions.get(token).lastSeen = Date.now();
+  const resolved = resolveAnySession(req);
+  if (resolved && (resolved.role === 'superadmin' || resolved.role === 'tenant_admin')) {
+    req.authSession = resolved;
     return next();
   }
   const cronSecret = getCronSecret();
   const headerSecret = String(req.headers['x-cron-secret'] || '').trim();
   if (cronSecret && headerSecret && timingSafeMatch(headerSecret, cronSecret)) {
+    req.authSession = { kind: 'cron', role: 'cron', tenantId: '*' };
     return next();
   }
   return res.status(401).json({ error: 'Admin session or valid cron secret required.' });
 }
+
+// --- Spark-Compatible Tenant & Staff Auth Endpoints (Zero Blaze / Zero Cloud Functions) ---
+app.get('/api/auth/status', (req, res) => {
+  const serverAuthReady = Boolean(getFirebaseServiceAccount());
+  const session = resolveAnySession(req);
+  res.json({
+    ok: true,
+    serverAuthReady,
+    mode: serverAuthReady ? 'render-firebase-rest' : 'legacy-client-fallback',
+    sparkCompatible: true,
+    adminConfigured: Boolean(getEnvAdminPassword() || claimedAdminRecord),
+    allowedOriginsCount: getAllowedOriginsSet().size,
+    sessionValid: Boolean(session),
+    role: session ? session.role : null,
+    tenantId: session && session.tenantId !== '*' ? session.tenantId : null,
+    tenantSlug: session && session.tenantSlug !== '*' ? session.tenantSlug : null
+  });
+});
+
+app.get('/api/auth/session', requireAnyAuthenticatedSession, (req, res) => {
+  const s = req.authSession;
+  res.json({
+    ok: true,
+    role: s.role,
+    tenantId: s.tenantId === '*' ? 'admin' : s.tenantId,
+    tenantSlug: s.tenantSlug === '*' ? 'admin' : s.tenantSlug,
+    staffId: s.staffId || null,
+    agencyName: s.agencyName || (s.role === 'superadmin' ? 'IT Master Company' : '')
+  });
+});
+
+app.post('/api/auth/login', async (req, res) => {
+  if (isRateLimited(req, 'user-login', 20, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many login attempts. Please wait and try again.' });
+  }
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({
+      error: 'Server-side tenant/staff authentication requires FIREBASE_SERVICE_ACCOUNT_JSON on Render.',
+      code: 'SERVER_AUTH_NOT_CONFIGURED'
+    });
+  }
+  const loginId = String(req.body?.loginId || req.body?.tenantId || '').trim().toLowerCase();
+  const password = String(req.body?.password || '').trim();
+  if (!loginId || !password) {
+    return res.status(400).json({ error: 'Login ID and password are required.' });
+  }
+  try {
+    // 1. Check tenant account first (exact legacy compatibility)
+    const tenants = await firestoreRunSingleFieldQuery('tenants', 'tenantId', loginId, 1);
+    if (tenants.length > 0) {
+      const tenant = tenants[0];
+      if (!verifyLegacyOrHashedPasswordServer(password, tenant)) {
+        return res.status(401).json({ error: 'Invalid Login ID or password.', code: 'INVALID_CREDENTIALS' });
+      }
+      const daysLeft = getLicenseDaysRemainingServer(tenant);
+      if (tenant.status === 'Suspended' || (daysLeft !== null && daysLeft < 0)) {
+        return res.status(403).json({ error: 'This workspace is suspended. Please contact administrator.', code: 'TENANT_SUSPENDED' });
+      }
+      const safeTenant = stripSensitiveFields(tenant);
+      safeTenant.role = 'tenant_admin';
+      const { token, expiresAt, session } = createUserSession({
+        role: 'tenant_admin',
+        tenantId: tenant.tenantId || loginId,
+        agencyName: tenant.agencyName || ''
+      });
+      const firebaseCustomToken = mintFirebaseCustomToken(`tenant_${session.tenantSlug}`, {
+        role: 'tenant_admin',
+        tenantId: session.tenantId,
+        tenantSlug: session.tenantSlug
+      });
+      return res.json({ ok: true, token, expiresAt, user: safeTenant, firebaseCustomToken });
+    }
+
+    // 2. Check staff account (tenant-scoped)
+    const staffRows = await firestoreRunSingleFieldQuery('staffAccounts', 'loginId', loginId, 1);
+    if (staffRows.length === 0) {
+      return res.status(401).json({ error: 'Invalid Login ID or password.', code: 'INVALID_CREDENTIALS' });
+    }
+    const staffAccount = staffRows[0];
+    if (staffAccount.status === 'Inactive' || staffAccount.deleted === true) {
+      return res.status(403).json({ error: 'This staff account is inactive or deleted.', code: 'ACCOUNT_DISABLED' });
+    }
+    if (!verifyLegacyOrHashedPasswordServer(password, staffAccount)) {
+      return res.status(401).json({ error: 'Invalid Login ID or password.', code: 'INVALID_CREDENTIALS' });
+    }
+    const staffTenantId = String(staffAccount.tenantId || '').trim().toLowerCase();
+    if (!staffTenantId) {
+      return res.status(403).json({ error: 'Staff workspace was not found.', code: 'TENANT_NOT_FOUND' });
+    }
+    const tenantRows = await firestoreRunSingleFieldQuery('tenants', 'tenantId', staffTenantId, 1);
+    if (tenantRows.length === 0) {
+      return res.status(403).json({ error: 'Staff workspace was not found.', code: 'TENANT_NOT_FOUND' });
+    }
+    const tenant = tenantRows[0];
+    if (tenant.status === 'Suspended') {
+      return res.status(403).json({ error: 'This workspace is suspended. Please contact administrator.', code: 'TENANT_SUSPENDED' });
+    }
+
+    let staffProfile = {};
+    const profileId = String(staffAccount.staffId || staffAccount.docId || '').trim();
+    if (profileId && tenant.docId) {
+      try {
+        const fetchedProfile = await firestoreGetDoc(`tenants/${encodeURIComponent(tenant.docId)}/staff/${encodeURIComponent(profileId)}`);
+        if (fetchedProfile) staffProfile = fetchedProfile;
+      } catch {}
+    }
+
+    const matchedStaff = stripSensitiveFields({
+      ...staffAccount,
+      ...staffProfile,
+      tenantId: tenant.tenantId || staffTenantId,
+      agencyName: tenant.agencyName,
+      headOffice: tenant.headOffice,
+      contactPhone: tenant.contactPhone,
+      subscriptionPlan: tenant.subscriptionPlan || 'Starter',
+      rolePermissions: tenant.rolePermissions || {},
+      role: 'staff',
+      staffRole: staffAccount.role || staffAccount.staffRole || staffAccount.designation || staffProfile.role || staffProfile.staffRole || 'Viewer',
+      staffId: staffAccount.staffId || staffProfile.staffId || staffAccount.docId,
+      staffAccountDocId: staffAccount.docId,
+      branchId: staffAccount.branchId || staffProfile.branchId || '',
+      branchName: staffAccount.branchName || staffProfile.branchName || '',
+      staffLoginId: staffAccount.loginId
+    });
+
+    const { token, expiresAt, session } = createUserSession({
+      role: 'staff',
+      tenantId: matchedStaff.tenantId,
+      staffId: matchedStaff.staffId,
+      staffAccountDocId: matchedStaff.staffAccountDocId,
+      agencyName: tenant.agencyName || ''
+    });
+    const firebaseCustomToken = mintFirebaseCustomToken(`staff_${session.tenantSlug}_${toTenantSlugServer(matchedStaff.staffId || staffAccount.docId)}`, {
+      role: 'staff',
+      tenantId: session.tenantId,
+      tenantSlug: session.tenantSlug
+    });
+    return res.json({ ok: true, token, expiresAt, user: matchedStaff, firebaseCustomToken });
+  } catch (err) {
+    console.error('Server auth login error:', err && err.message ? err.message : err);
+    return res.status(502).json({ error: 'Authentication backend unavailable. Please retry.' });
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  const token = extractBearerToken(req);
+  if (token) {
+    userSessions.delete(token);
+    adminSessions.delete(token);
+  }
+  res.json({ ok: true });
+});
+
+app.post('/api/auth/change-password', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (s.role === 'superadmin') {
+    return res.status(400).json({ error: 'Use /api/admin/change-password for IT Master Admin.' });
+  }
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'Server-side password change requires FIREBASE_SERVICE_ACCOUNT_JSON.' });
+  }
+  const oldPassword = String(req.body?.oldPassword || '').trim();
+  const newPassword = String(req.body?.newPassword || '').trim();
+  if (!isStrongPassword(newPassword) || newPassword === oldPassword) {
+    return res.status(400).json({
+      error: 'New password must be at least 8 characters, include a letter and a number, and differ from current password.'
+    });
+  }
+  try {
+    const hashed = makePbkdf2HashServer(newPassword);
+    if (s.role === 'staff') {
+      let account = s.staffAccountDocId ? await firestoreGetDoc(`staffAccounts/${encodeURIComponent(s.staffAccountDocId)}`) : null;
+      if (!account && s.staffId) {
+        const linked = await firestoreRunSingleFieldQuery('staffAccounts', 'staffId', s.staffId, 1);
+        account = linked[0] || null;
+      }
+      if (!account) return res.status(404).json({ error: 'Staff account not found.' });
+      if (String(account.tenantId || '').trim().toLowerCase() !== s.tenantId) {
+        return res.status(403).json({ error: 'Tenant boundary violation.' });
+      }
+      if (!verifyLegacyOrHashedPasswordServer(oldPassword, account)) {
+        return res.status(401).json({ error: 'Current password incorrect.' });
+      }
+      await firestorePatchFields(
+        `staffAccounts/${encodeURIComponent(account.docId)}`,
+        {
+          passwordHash: { stringValue: hashed.hash },
+          salt: { stringValue: hashed.salt },
+          updatedAt: { timestampValue: new Date().toISOString() }
+        },
+        ['password']
+      );
+    } else {
+      const tenants = await firestoreRunSingleFieldQuery('tenants', 'tenantId', s.tenantId, 1);
+      if (!tenants.length) return res.status(404).json({ error: 'Tenant account not found.' });
+      const tenant = tenants[0];
+      if (!verifyLegacyOrHashedPasswordServer(oldPassword, tenant)) {
+        return res.status(401).json({ error: 'Current password incorrect.' });
+      }
+      await firestorePatchFields(
+        `tenants/${encodeURIComponent(tenant.docId)}`,
+        {
+          passwordHash: { stringValue: hashed.hash },
+          salt: { stringValue: hashed.salt },
+          updatedAt: { timestampValue: new Date().toISOString() }
+        },
+        ['password']
+      );
+    }
+    userSessions.delete(s.token);
+    const rotated = createUserSession(s);
+    return res.json({ ok: true, token: rotated.token, expiresAt: rotated.expiresAt });
+  } catch (err) {
+    console.error('Server password change error:', err && err.message ? err.message : err);
+    return res.status(502).json({ error: 'Password update failed.' });
+  }
+});
+
+app.post('/api/auth/verify-tenant-access', requireAnyAuthenticatedSession, (req, res) => {
+  const s = req.authSession;
+  const targetTenant = String(req.body?.tenantId || '').trim().toLowerCase();
+  if (!targetTenant) return res.status(400).json({ error: 'target tenantId is required.' });
+  const allowed = s.role === 'superadmin' || s.tenantId === targetTenant || s.tenantSlug === toTenantSlugServer(targetTenant);
+  if (!allowed) {
+    return res.status(403).json({ ok: false, allowed: false, error: 'Cross-tenant access denied.' });
+  }
+  return res.json({ ok: true, allowed: true, role: s.role, tenantId: s.tenantId });
+});
 
 app.get('/api/integrations/status', (_req, res) => {
   res.json({
@@ -257,13 +845,16 @@ app.get('/api/integrations/status', (_req, res) => {
     cronSecretConfigured: Boolean(getCronSecret()),
     cibilLiveApiConfigured: Boolean(String(process.env.CIBIL_API_KEY || '').trim()),
     adminConfigured: Boolean(getEnvAdminPassword() || claimedAdminRecord),
+    serverAuthReady: Boolean(getFirebaseServiceAccount()),
+    firebaseCustomTokenEnabled: Boolean(getFirebaseServiceAccount()),
+    corsMode: 'allowlist',
     recentWebhookCount: lenderWebhookEvents.length,
     recentReminderRuns: reminderRuns.length
   });
 });
 
 // Server-side OCR document verification using @google/genai Interactions API
-app.post('/api/ocr/verify-document', express.json({ limit: '16mb' }), async (req, res) => {
+app.post('/api/ocr/verify-document', express.json({ limit: '16mb' }), requireProtectedOrFallback, async (req, res) => {
   if (isRateLimited(req, 'ocr-verify', 20, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'Too many OCR requests. Please wait a few minutes.' });
   }
@@ -343,7 +934,7 @@ app.post('/api/ocr/verify-document', express.json({ limit: '16mb' }), async (req
 });
 
 // Server-side WhatsApp Business Cloud API sender
-app.post('/api/whatsapp/send', async (req, res) => {
+app.post('/api/whatsapp/send', requireProtectedOrFallback, async (req, res) => {
   if (isRateLimited(req, 'wa-send', 30, 10 * 60 * 1000)) {
     return res.status(429).json({ error: 'Rate limit reached for WhatsApp messages. Please wait.' });
   }
@@ -442,6 +1033,7 @@ app.post('/api/webhooks/lender-status', (req, res) => {
   const event = {
     id: crypto.randomBytes(8).toString('hex'),
     leadId,
+    tenantId: String(req.body?.tenantId || '').trim().toLowerCase().slice(0, 120),
     lenderName: String(req.body?.lenderName || '').trim().slice(0, 100),
     status,
     approvedAmount: Math.max(0, Number(req.body?.approvedAmount) || 0),
@@ -454,8 +1046,16 @@ app.post('/api/webhooks/lender-status', (req, res) => {
   res.json({ ok: true, event });
 });
 
-app.get('/api/webhooks/events', requireAdminSession, (_req, res) => {
-  res.json({ ok: true, events: lenderWebhookEvents, reminderRuns });
+app.get('/api/webhooks/events', requireAnyAuthenticatedSession, (req, res) => {
+  const s = req.authSession;
+  if (s.role === 'superadmin') {
+    return res.json({ ok: true, events: lenderWebhookEvents, reminderRuns });
+  }
+  if (s.role !== 'tenant_admin') {
+    return res.status(403).json({ error: 'Only IT Admin or Tenant Admin can view webhook events.' });
+  }
+  const scopedEvents = lenderWebhookEvents.filter((ev) => ev.tenantId && String(ev.tenantId).toLowerCase() === s.tenantId);
+  return res.json({ ok: true, events: scopedEvents, reminderRuns: [] });
 });
 
 // Internal deterministic CIBIL / Auto-Finance Eligibility Pre-Screen

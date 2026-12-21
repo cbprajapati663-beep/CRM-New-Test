@@ -1,0 +1,33 @@
+services:
+  - type: web
+    name: heritage-crm-new-test-api
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: ALLOWED_ORIGINS
+        value: https://crm.heritageautofinance.in,https://cbprajapati663-beep.github.io
+      - key: FIREBASE_PROJECT_ID
+        value: heritage-crm-f179a
+      - key: ADMIN_MASTER_PASSWORD
+        sync: false
+      - key: ADMIN_RESET_PHONE
+        sync: false
+      - key: FIREBASE_SERVICE_ACCOUNT_JSON
+        sync: false
+      - key: GEMINI_API_KEY
+        sync: false
+      - key: WHATSAPP_ACCESS_TOKEN
+        sync: false
+      - key: WHATSAPP_PHONE_NUMBER_ID
+        sync: false
+      - key: LENDER_WEBHOOK_SECRET
+        sync: false
+      - key: AUTOMATION_CRON_SECRET
+        sync: false
+      - key: CIBIL_API_KEY
+        sync: false

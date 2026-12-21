@@ -60,6 +60,39 @@
     button.disabled = true;
     button.textContent = 'Checking…';
     try {
+      // Try Spark-compatible Render backend login first
+      try {
+        const fetchFn = window.hafApiFetch || fetch;
+        const authResp = await fetchFn('/api/auth/login', {
+          method: 'POST',
+          skipAuth: true,
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ loginId: tenantId, password })
+        });
+        const authData = await authResp.json().catch(() => ({}));
+        if (authResp.ok && authData.ok && authData.user) {
+          if (authData.firebaseCustomToken && window.firebase && firebase.auth) {
+            try {
+              await firebase.auth().signInWithCustomToken(authData.firebaseCustomToken);
+            } catch (_) {}
+          }
+          localStorage.setItem('haf_active_session_user_v2', JSON.stringify(authData.user));
+          window.location.replace('../index.html');
+          return;
+        }
+        if (authResp.status === 401 || authResp.status === 403 || authResp.status === 429) {
+          throw new Error(authData.code === 'TENANT_SUSPENDED'
+            ? 'This workspace is suspended. Please contact your service provider.'
+            : 'Invalid tenant ID or password.');
+        }
+      } catch (serverErr) {
+        if (serverErr.message === 'Invalid tenant ID or password.' ||
+            serverErr.message === 'This workspace is suspended. Please contact your service provider.') {
+          throw serverErr;
+        }
+      }
+
+      // Legacy fallback until FIREBASE_SERVICE_ACCOUNT_JSON is configured on Render
       const snapshot = await tenants.where('tenantId', '==', tenantId).limit(1).get();
       if (snapshot.empty) throw new Error('Invalid tenant ID or password.');
       const doc = snapshot.docs[0];

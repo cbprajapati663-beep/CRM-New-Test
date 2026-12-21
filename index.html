@@ -14,7 +14,6 @@
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-storage-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-auth-compat.js"></script>
-    <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-functions-compat.js"></script>
 </head>
 <body>
 
@@ -1838,13 +1837,14 @@
     </div>
 </div>
 
-<script src="assets/js/app.js?v=role-default-zero-access-fix-20261026-1"></script>
+<script src="assets/js/runtime-config.js?v=20261221-1"></script>
+<script src="assets/js/app.js?v=20261221-3"></script>
 <script src="assets/js/crm-upgrades.js?v=20261221-1"></script>
-<script src="assets/js/next-level.js?v=20261221-1"></script>
+<script src="assets/js/next-level.js?v=20261221-3"></script>
 <script>
   // Keep the public CRM URL client-only; expose the IT Admin login only at /admin/.
   (function () {
-    var isAdminRoute = /^\/admin\/?$/.test(window.location.pathname);
+    var isAdminRoute = /^\/admin(\/index\.html)?\/?$/.test(window.location.pathname);
     var clientButton = document.getElementById('btnAuthClient');
     var adminButton = document.getElementById('btnAuthAdmin');
     if (clientButton) clientButton.style.display = isAdminRoute ? 'none' : '';

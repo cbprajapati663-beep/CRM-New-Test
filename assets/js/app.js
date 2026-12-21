@@ -143,15 +143,33 @@
     }
 
     async function refreshAdminAuthStatus() {
-        // GitHub Pages has no /api server. Admin credentials are managed only
-        // through Firebase Secret Manager; the callable verifies them server-side.
-        adminAuthStatus = {
-            configured: true,
-            envManaged: true,
-            resetEnabled: false,
-            loaded: true
-        };
+        try {
+            const headers = adminAuthToken ? { Authorization: 'Bearer ' + adminAuthToken } : {};
+            const fetchFn = window.hafApiFetch || fetch;
+            const res = await fetchFn('/api/admin/status', { headers, skipAuth: true });
+            if (!res.ok) throw new Error('status check failed');
+            const data = await res.json();
+            adminAuthStatus = {
+                configured: Boolean(data.configured),
+                envManaged: Boolean(data.envManaged),
+                resetEnabled: Boolean(data.resetEnabled),
+                loaded: true
+            };
+        } catch (error) {
+            console.warn('Admin auth status unavailable:', error);
+            adminAuthStatus.loaded = false;
+        }
         updateAdminSetupUI();
+    }
+
+    if (window.hafAuthToken && typeof window.hafAuthToken.onUnauthorized === 'function') {
+        window.hafAuthToken.onUnauthorized(function () {
+            if (adminAuthToken || window.hafAuthToken.get()) {
+                adminAuthToken = null;
+                window.hafAuthToken.clear();
+                console.warn('Server session expired (401). Please sign in again.');
+            }
+        });
     }
 
     window.setAuthTab = function(mode) {
@@ -421,11 +439,15 @@
 
             // Clear the auth state directly so an unrelated UI/permission
             // exception cannot interrupt logout before the login page appears.
-            if (adminAuthToken) {
+            const activeApiToken = adminAuthToken || (window.hafAuthToken && window.hafAuthToken.get());
+            if (activeApiToken) {
                 try {
-                    fetch('/api/admin/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + adminAuthToken } }).catch(() => {});
+                    const logoutPath = adminAuthToken ? '/api/admin/logout' : '/api/auth/logout';
+                    const url = window.hafApiUrl ? window.hafApiUrl(logoutPath) : logoutPath;
+                    fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + activeApiToken } }).catch(() => {});
                 } catch (_) {}
             }
+            if (window.hafAuthToken) window.hafAuthToken.clear();
             adminAuthToken = null;
             adminSessionUser = null;
             try { localStorage.removeItem(SESSION_KEY); } catch (error) {}
@@ -567,23 +589,58 @@
                 return;
             }
 
-            await refreshAdminAuthStatus();
+            if (!adminAuthStatus.loaded) {
+                await refreshAdminAuthStatus();
+            }
+
+            const needsSetup = adminAuthStatus.loaded && !adminAuthStatus.configured;
+            if (needsSetup) {
+                const confirmEl = document.getElementById('loginConfirmPassword');
+                const confirmPass = confirmEl ? confirmEl.value.trim() : '';
+                if (!staffPasswordIsStrong(pass)) {
+                    if (loginError) {
+                        loginError.textContent = 'Master password must be at least 8 characters and include both a letter and a number.';
+                        loginError.style.display = 'block';
+                    }
+                    return;
+                }
+                if (pass !== confirmPass) {
+                    if (loginError) {
+                        loginError.textContent = 'Password and confirm password do not match.';
+                        loginError.style.display = 'block';
+                    }
+                    return;
+                }
+            }
+
             const oldTextAdmin = btn ? btn.textContent : '';
             if (btn) {
                 btn.disabled = true;
-                btn.textContent = 'Verifying...';
+                btn.textContent = needsSetup ? 'Saving...' : 'Verifying...';
             }
 
             try {
-                const authenticateAdmin = firebase.functions('asia-south1').httpsCallable('authenticateItMaster');
-                const authResult = await authenticateAdmin({ password: pass });
-                if (!authResult.data || !authResult.data.token) {
-                    throw new Error('Admin authentication bridge returned no token.');
+                const endpoint = needsSetup ? '/api/admin/setup' : '/api/admin/login';
+                const fetchFn = window.hafApiFetch || fetch;
+                const res = await fetchFn(endpoint, {
+                    method: 'POST',
+                    skipAuth: true,
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ password: pass })
+                });
+                const payload = await res.json().catch(() => ({}));
+                if (!res.ok || !payload.token) {
+                    if (res.status === 409) await refreshAdminAuthStatus();
+                    if (loginError) {
+                        loginError.textContent = payload.error || 'Invalid admin password.';
+                        loginError.style.display = 'block';
+                    }
+                    return;
                 }
-                await firebase.auth().signInWithCustomToken(authResult.data.token);
-                adminAuthToken = authResult.data.token;
+
+                adminAuthToken = payload.token;
+                if (window.hafAuthToken) window.hafAuthToken.set(payload.token);
                 adminAuthStatus.configured = true;
-                adminAuthStatus.envManaged = true;
                 adminAuthStatus.loaded = true;
                 if (loginError) loginError.style.display = 'none';
                 const overlay = document.getElementById('authOverlay');
@@ -600,7 +657,7 @@
             } catch (error) {
                 console.error('Admin login error:', error);
                 if (loginError) {
-                    loginError.textContent = 'Invalid admin password or authentication service unavailable.';
+                    loginError.textContent = 'Admin authentication service unreachable. Please retry.';
                     loginError.style.display = 'block';
                 }
                 return;
@@ -654,14 +711,45 @@
         };
 
         try {
-            // Establish Firebase Authentication before tenant/staff Firestore reads.
-            const authenticateLegacy = firebase.functions('asia-south1').httpsCallable('authenticateLegacyCrmUser');
-            const authResult = await authenticateLegacy({ loginId: uid, password: pass });
-            if (!authResult.data || !authResult.data.token) throw new Error('Authentication bridge returned no token.');
-            await firebase.auth().signInWithCustomToken(authResult.data.token);
+            // Spark-compatible server-side login via Render API (when configured).
+            // Never bypasses 401/403/429 rejections; gracefully falls back to existing
+            // Firestore login only if server auth backend returns 503 not configured.
+            try {
+                const fetchFn = window.hafApiFetch || fetch;
+                const authResp = await fetchFn('/api/auth/login', {
+                    method: 'POST',
+                    skipAuth: true,
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ loginId: uid, password: pass })
+                });
+                const authData = await authResp.json().catch(() => ({}));
+                if (authResp.ok && authData.ok && authData.user) {
+                    if (authData.token && window.hafAuthToken) {
+                        window.hafAuthToken.set(authData.token);
+                    }
+                    if (authData.firebaseCustomToken && window.firebase && firebase.auth) {
+                        try {
+                            await firebase.auth().signInWithCustomToken(authData.firebaseCustomToken);
+                        } catch (ctErr) {
+                            console.warn('Firebase custom token sign-in skipped:', ctErr && ctErr.message);
+                        }
+                    }
+                    finishLogin(authData.user);
+                    return;
+                }
+                if (authResp.status === 401 || authResp.status === 403 || authResp.status === 429) {
+                    throw new Error(authData.code || 'INVALID_CREDENTIALS');
+                }
+            } catch (serverErr) {
+                const code = serverErr && serverErr.message;
+                if (['INVALID_CREDENTIALS', 'ACCOUNT_DISABLED', 'TENANT_SUSPENDED', 'TENANT_NOT_FOUND'].includes(code)) {
+                    throw serverErr;
+                }
+                console.warn('Render server auth unavailable; falling back to legacy Firestore verification:', serverErr && serverErr.message);
+            }
 
-            // Tenant login: read directly from Firestore so a stale tenantsCache
-            // can never prevent a valid login.
+            // Legacy compatibility fallback: read directly from Firestore so existing
+            // users are never locked out before FIREBASE_SERVICE_ACCOUNT_JSON is set on Render.
             let snapshot = await tenantsCollection
                 .where('tenantId', '==', uid)
                 .limit(1)
@@ -810,9 +898,15 @@
 
     function logoutCurrentUser() {
         if (!confirm("Kya aap logout karna chahte hain?")) return;
-        const token = adminAuthToken;
-        if (token) {
-            fetch('/api/admin/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token } }).catch(() => {});
+        const activeToken = adminAuthToken || (window.hafAuthToken && window.hafAuthToken.get());
+        if (activeToken) {
+            const logoutPath = adminAuthToken ? '/api/admin/logout' : '/api/auth/logout';
+            const url = window.hafApiUrl ? window.hafApiUrl(logoutPath) : logoutPath;
+            fetch(url, { method: 'POST', headers: { Authorization: 'Bearer ' + activeToken } }).catch(() => {});
+        }
+        if (window.hafAuthToken) window.hafAuthToken.clear();
+        if (window.firebase && firebase.auth && firebase.auth().currentUser) {
+            firebase.auth().signOut().catch(() => {});
         }
         setCurrentSessionUser(null);
         location.reload();
@@ -850,7 +944,8 @@
         if (u.role === 'superadmin') {
             const errorEl = document.getElementById('cmpError');
             try {
-                const res = await fetch('/api/admin/change-password', {
+                const fetchFn = window.hafApiFetch || fetch;
+                const res = await fetchFn('/api/admin/change-password', {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json',
@@ -864,7 +959,10 @@
                     errorEl.style.display = 'block';
                     return;
                 }
-                if (payload.token) adminAuthToken = payload.token;
+                if (payload.token) {
+                    adminAuthToken = payload.token;
+                    if (window.hafAuthToken) window.hafAuthToken.set(payload.token);
+                }
                 alert("✓ Admin Master Password successfully update ho gaya!");
                 document.getElementById('changeMyPasswordModal').style.display = 'none';
             } catch (error) {
@@ -873,6 +971,30 @@
                 errorEl.style.display = 'block';
             }
         } else {
+            // Prefer Render server-side password update when a verified session token is active
+            if (window.hafAuthToken && window.hafAuthToken.get()) {
+                try {
+                    const fetchFn = window.hafApiFetch || fetch;
+                    const sRes = await fetchFn('/api/auth/change-password', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ oldPassword: oldP, newPassword: newP })
+                    });
+                    const sData = await sRes.json().catch(() => ({}));
+                    if (sRes.ok && sData.ok) {
+                        if (sData.token) window.hafAuthToken.set(sData.token);
+                        alert("✓ Aapka password successfully update ho gaya!");
+                        document.getElementById('changeMyPasswordModal').style.display = 'none';
+                        return;
+                    }
+                    if (sRes.status === 401 || sRes.status === 400 || sRes.status === 403) {
+                        const errorEl = document.getElementById('cmpError');
+                        errorEl.textContent = sData.error || 'Current password incorrect!';
+                        errorEl.style.display = 'block';
+                        return;
+                    }
+                } catch (_) {}
+            }
             try {
                 if (u.role === 'staff') {
                     const staffId = String(u.staffId || '').trim();
@@ -2079,8 +2201,10 @@
 
         if (role === 'admin') {
             try {
-                const res = await fetch('/api/admin/reset', {
+                const fetchFn = window.hafApiFetch || fetch;
+                const res = await fetchFn('/api/admin/reset', {
                     method: 'POST',
+                    skipAuth: true,
                     headers: { 'Content-Type': 'application/json' },
                     body: JSON.stringify({ phone, newPassword: newPass })
                 });
@@ -4596,8 +4720,9 @@
             item.appendChild(remove);wrap.appendChild(item);
         }); row.appendChild(wrap);
     }
-    window.uploadChecklistFiles=async function(input,name,statusEl){
-        const files=Array.from(input.files||[]);
+    window.uploadChecklistFiles=async function(input,name,statusEl,options){
+        const files=(options&&Array.isArray(options.files))?options.files:Array.from(input.files||[]);
+        const forceCloud=!!(options&&options.forceCloud);
         const setStatus=(message,color)=>{if(statusEl){statusEl.textContent=message;statusEl.style.color=color||'var(--text-muted)';}};
         if(!files.length){setStatus('File select nahi hui.');return;}
         const leadId=document.getElementById('docTrackerLead').value;
@@ -4609,7 +4734,6 @@
         if(!tenantId){setStatus('❌ Secure tenant session nahi mila. Logout karke dobara login karein.','#f87171');input.value='';return;}
         const uploaded=[],storageRefs=[];
         const uploadButton=input.parentElement&&input.parentElement.querySelector('button');
-        const formatBytes=value=>value<1024*1024?Math.max(1,Math.round(value/1024))+' KB':(value/1024/1024).toFixed(1)+' MB';
         const safeSegment=value=>String(value||'unknown').replace(/[^a-zA-Z0-9_-]/g,'_').slice(0,100);
         const setBusy=busy=>{input.disabled=busy;if(uploadButton){uploadButton.disabled=busy;uploadButton.textContent=busy?'⏳ Uploading…':(documentEntryFor(lead,name).attachments||[]).length?'＋ Add More ('+(documentEntryFor(lead,name).attachments||[]).length+')':'⬆ Upload';}};
         const mergeAttachments=(...groups)=>{
@@ -4621,7 +4745,7 @@
             return result;
         };
         const saveLocalFallback=async reason=>{
-            setStatus('💾 Cloud upload available nahi hua. Device par secure local save ho raha hai…','#fbbf24');
+            setStatus('💾 Device Vault par local save ho raha hai…','#fbbf24');
             const localFiles=[];
             for(let index=0;index<files.length;index++){
                 const file=files[index];
@@ -4639,8 +4763,59 @@
             loadDocumentChecklist();
             const row=Array.from(document.querySelectorAll('#docTrackerRows [data-doc-name]')).find(el=>el.dataset.docName===name);
             const freshStatus=row&&row.querySelector('.doc-upload-status');
-            if(freshStatus){freshStatus.textContent='⚠️ '+localFiles.length+' file(s) is device/browser par save hui. Cloud sync nahi hua; isi device/browser se access/share karein. Cloud error: '+String(reason||'unknown').slice(0,220);freshStatus.style.color='#fbbf24';}
+            if(freshStatus){freshStatus.textContent='✅ '+localFiles.length+' file(s) is browser ke Device Vault mein save ho gayi. Cloud sync baad mein "☁️ Sync" se kar sakte hain. ('+String(reason||'Pending Firebase Auth/Rules').slice(0,140)+')';freshStatus.style.color='#34d399';}
         };
+        const renderUploadRecovery=(rootCause,reasonForVault)=>{
+            if(statusEl){
+                statusEl.textContent='';
+                const msgSpan=document.createElement('span');
+                msgSpan.style.color='#fbbf24';
+                msgSpan.textContent='⚠️ '+rootCause+' ';
+                const vaultBtn=document.createElement('button');
+                vaultBtn.type='button';
+                vaultBtn.className='btn-quick';
+                vaultBtn.style.cssText='margin-left:6px;background:#0f766e;color:#fff;font-weight:700;padding:3px 9px;';
+                vaultBtn.textContent='💾 Save in Device Vault Now';
+                vaultBtn.onclick=async()=>{
+                    vaultBtn.disabled=true;
+                    vaultBtn.textContent='Saving…';
+                    try{
+                        await saveLocalFallback(reasonForVault);
+                        try{
+                            const docsNow=Array.isArray(lead.documents)?lead.documents:[];
+                            await leadsCollection.doc(leadId).update({documents:docsNow});
+                        }catch(metaErr){console.warn('Metadata sync skipped:',metaErr);}
+                    }catch(saveErr){
+                        setStatus('❌ Device Vault save failed: '+(saveErr&&saveErr.message||saveErr),'#f87171');
+                    }
+                };
+                const retryBtn=document.createElement('button');
+                retryBtn.type='button';
+                retryBtn.className='btn-quick';
+                retryBtn.style.cssText='margin-left:6px;background:#1e293b;color:#f8fafc;border:1px solid #475569;font-weight:600;padding:3px 9px;';
+                retryBtn.textContent='↻ Try Cloud Upload';
+                retryBtn.onclick=()=>{
+                    window.uploadChecklistFiles(input,name,statusEl,{files,forceCloud:true});
+                };
+                const fixBtn=document.createElement('button');
+                fixBtn.type='button';
+                fixBtn.className='btn-quick';
+                fixBtn.style.cssText='margin-left:6px;background:#38bdf8;color:#082f49;font-weight:700;padding:3px 9px;';
+                fixBtn.textContent='🔧 Fix Cloud Setup';
+                fixBtn.onclick=()=>{closeDocumentTracker();if(typeof window.switchView==='function')window.switchView('automation');};
+                statusEl.append(msgSpan,vaultBtn,retryBtn,fixBtn);
+            }
+            if(window.hafNext&&typeof window.hafNext.showUploadDiagnosticsBanner==='function'){
+                window.hafNext.showUploadDiagnosticsBanner(rootCause,safeSegment(tenantId));
+            }
+        };
+        const currentAuthUser=(window.firebase&&firebase.auth)?firebase.auth().currentUser:null;
+        if(!currentAuthUser&&!forceCloud){
+            const preflightReason='Firebase Auth sign-in active nahi hai, isliye Cloud Storage upload abhi pause kiya gaya hai (customer-documents/'+safeSegment(tenantId)+'/).';
+            renderUploadRecovery(preflightReason,'Firebase Auth signed out');
+            input.value='';
+            return;
+        }
         setBusy(true);
         try{
             let cloudFailure=null;
@@ -4706,50 +4881,20 @@
             }
             const cloudMessage=String(cloudFailure&&cloudFailure.message||'Firebase Storage upload error');
             const isAuthErr=/storage\/unauthorized|unauthorized|permission/i.test(cloudMessage);
-            const hasFirebaseAuthUser=!!(window.firebase&&firebase.auth&&firebase.auth().currentUser);
+            const activeAuthUser=(window.firebase&&firebase.auth)?firebase.auth().currentUser:null;
             const rootCause=isAuthErr
-                ? (hasFirebaseAuthUser
-                    ? 'Firebase Storage rules do not allow path customer-documents/' + safeSegment(tenantId) + '/... yet.'
+                ? (activeAuthUser
+                    ? 'Firebase Auth signed in ('+(activeAuthUser.email||activeAuthUser.uid)+'), lekin Storage rules path customer-documents/'+safeSegment(tenantId)+'/... allow nahi kar rahi hain.'
                     : 'Firebase Auth user is signed out (Storage Rules block unauthenticated uploads).')
                 : 'Cloud upload failed: '+cloudMessage.slice(0,180);
-            console.error('Cloud document upload denied:',cloudFailure);
-            if(statusEl){
-                statusEl.textContent='';
-                const msgSpan=document.createElement('span');
-                msgSpan.style.color='#fbbf24';
-                msgSpan.textContent='⚠️ '+rootCause+' ';
-                const vaultBtn=document.createElement('button');
-                vaultBtn.type='button';
-                vaultBtn.className='btn-quick';
-                vaultBtn.style.cssText='margin-left:6px;background:#0f766e;color:#fff;font-weight:700;padding:3px 9px;';
-                vaultBtn.textContent='💾 Save in Device Vault Now';
-                vaultBtn.onclick=async()=>{
-                    vaultBtn.disabled=true;
-                    vaultBtn.textContent='Saving…';
-                    try{
-                        await saveLocalFallback(cloudMessage);
-                        // Also persist metadata reference safely in Firestore if allowed
-                        try{
-                            const docsNow=Array.isArray(lead.documents)?lead.documents:[];
-                            await leadsCollection.doc(leadId).update({documents:docsNow});
-                        }catch(metaErr){console.warn('Metadata sync skipped:',metaErr);}
-                    }catch(saveErr){
-                        setStatus('❌ Device Vault save failed: '+(saveErr&&saveErr.message||saveErr),'#f87171');
-                    }
-                };
-                const fixBtn=document.createElement('button');
-                fixBtn.type='button';
-                fixBtn.className='btn-quick';
-                fixBtn.style.cssText='margin-left:6px;background:#38bdf8;color:#082f49;font-weight:700;padding:3px 9px;';
-                fixBtn.textContent='🔧 Fix Cloud Setup';
-                fixBtn.onclick=()=>{closeDocumentTracker();if(typeof window.switchView==='function')window.switchView('automation');};
-                statusEl.append(msgSpan,vaultBtn,fixBtn);
+            if(isAuthErr){
+                console.warn('Cloud document upload blocked by Storage rules:',cloudFailure&&cloudFailure.code||cloudMessage);
+            }else{
+                console.warn('Cloud document upload failed:',cloudMessage);
             }
-            if(window.hafNext&&typeof window.hafNext.showUploadDiagnosticsBanner==='function'){
-                window.hafNext.showUploadDiagnosticsBanner(rootCause,safeSegment(tenantId));
-            }
+            renderUploadRecovery(rootCause,cloudMessage);
         }catch(error){
-            console.error('Document upload failed:',error);
+            console.warn('Document upload failed:',error&&error.message||error);
             setStatus('❌ Upload/save failed: '+(error&&error.message||error),'#f87171');
         }finally{setBusy(false);input.value='';}
     };
@@ -5677,7 +5822,9 @@
         selectedReportingMonth,
         reportingMonthOfLead,
         isFeatureEnabled,
-        requireFeatureAccess
+        requireFeatureAccess,
+        apiUrl: (path) => (window.hafApiUrl ? window.hafApiUrl(path) : path),
+        getUserAuthToken: () => (window.hafAuthToken ? window.hafAuthToken.get() : null)
     };
 
 

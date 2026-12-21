@@ -63,10 +63,19 @@
 
     function authHeaders() {
         const c = core();
-        const token = typeof c.getAdminAuthToken === 'function' ? c.getAdminAuthToken() : '';
+        const adminTok = typeof c.getAdminAuthToken === 'function' ? c.getAdminAuthToken() : '';
+        const userTok = window.hafAuthToken && typeof window.hafAuthToken.get === 'function' ? window.hafAuthToken.get() : '';
+        const token = adminTok || userTok || '';
         const headers = { 'Content-Type': 'application/json' };
         if (token) headers.Authorization = 'Bearer ' + token;
         return headers;
+    }
+
+    function apiFetch(path, options) {
+        if (typeof window.hafApiFetch === 'function') {
+            return window.hafApiFetch(path, options);
+        }
+        return fetch(path, options);
     }
 
     function fileToBase64(blob) {
@@ -114,6 +123,12 @@
         if (!lead || !file || !file.localKey) return;
         if (typeof c.getLocalDocument !== 'function') return;
         const { tenantId, tenantSlug, bucket } = getActiveTenantInfo();
+        const authUser = (window.firebase && firebase.auth) ? firebase.auth().currentUser : null;
+        if (!authUser) {
+            showUploadDiagnosticsBanner('Cloud sync paused: Firebase Auth sign-in required before uploading to customer-documents/' + tenantSlug + '/.', tenantSlug);
+            alert('Cloud sync se pehle Automation & Lender Hub mein Firebase Auth se sign in karein aur firebase/storage.rules deploy confirm karein.');
+            return;
+        }
         try {
             const saved = await c.getLocalDocument(file.localKey);
             if (!saved || !saved.blob) {
@@ -215,9 +230,9 @@
     }
 
     async function callOcrApi({ mimeType, base64Data, expectedCategory, expectedName, expectedVehicle }) {
-        const res = await fetch('/api/ocr/verify-document', {
+        const res = await apiFetch('/api/ocr/verify-document', {
             method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
+            headers: authHeaders(),
             body: JSON.stringify({ mimeType, base64Data, expectedCategory, expectedName, expectedVehicle })
         });
         const data = await res.json().catch(() => ({}));
@@ -321,12 +336,19 @@
         const fbUser = window.firebase && firebase.auth ? firebase.auth().currentUser : null;
 
         let serverStatus = {};
+        let backendReachable = false;
         try {
-            const resp = await fetch('/api/integrations/status');
-            if (resp.ok) serverStatus = await resp.json();
+            const resp = await apiFetch('/api/integrations/status', { skipAuth: true });
+            if (resp.ok) {
+                serverStatus = await resp.json();
+                backendReachable = true;
+            }
         } catch (_) {}
 
+        const apiTarget = (window.HAF_RUNTIME_CONFIG && window.HAF_RUNTIME_CONFIG.apiBaseUrl) || 'Same-Origin';
         const cards = [
+            { label: 'Render Backend API', ok: backendReachable, text: backendReachable ? (apiTarget + ' (Online)') : (apiTarget + ' (Unreachable)') },
+            { label: 'Spark Auth Mode', ok: !!serverStatus.serverAuthReady, text: serverStatus.serverAuthReady ? 'Server-Verified + Custom Token' : 'Legacy Fallback (Add SA JSON)' },
             { label: 'Firebase Auth', ok: !!fbUser, text: fbUser ? ('Signed in: ' + (fbUser.email || fbUser.uid.slice(0, 10))) : 'Not signed in (Custom Session)' },
             { label: 'Storage Path', ok: !!fbUser, text: 'customer-documents/' + tenantSlug + '/' },
             { label: 'Gemini OCR API', ok: !!serverStatus.geminiOcrConfigured, text: serverStatus.geminiOcrConfigured ? 'Active (Server Key)' : 'Needs GEMINI_API_KEY' },
@@ -383,9 +405,18 @@
             "rules_version = '2';",
             'service firebase.storage {',
             '  match /b/{bucket}/o {',
+            '    function isAllowedDoc() {',
+            '      return request.resource != null && request.resource.contentType != null && (',
+            '        request.resource.contentType.matches("application/pdf") ||',
+            '        request.resource.contentType.matches("image/(jpeg|jpg|png|webp)") ||',
+            '        request.resource.contentType.matches("text/(plain|csv)") ||',
+            '        request.resource.contentType.matches("application/vnd\\\\.openxmlformats-officedocument\\\\.(wordprocessingml\\\\.document|spreadsheetml\\\\.sheet)") ||',
+            '        request.resource.contentType.matches("application/(msword|vnd\\\\.ms-excel)")',
+            '      );',
+            '    }',
             '    match /customer-documents/{tenantSlug}/{leadId}/{fileName} {',
             '      allow read: if request.auth != null && (request.auth.token.role == "superadmin" || request.auth.token.tenantSlug == tenantSlug || request.auth.token.tenantId == tenantSlug);',
-            '      allow create, update: if request.auth != null && (request.auth.token.role == "superadmin" || request.auth.token.tenantSlug == tenantSlug || request.auth.token.tenantId == tenantSlug) && request.resource.size <= 15 * 1024 * 1024;',
+            '      allow create, update: if request.auth != null && (request.auth.token.role == "superadmin" || request.auth.token.tenantSlug == tenantSlug || request.auth.token.tenantId == tenantSlug) && isAllowedDoc() && request.resource.size > 0 && request.resource.size <= 15 * 1024 * 1024;',
             '      allow delete: if request.auth != null && (request.auth.token.role == "superadmin" || (request.auth.token.role == "tenant_admin" && (request.auth.token.tenantSlug == tenantSlug || request.auth.token.tenantId == tenantSlug)));',
             '    }',
             '    match /{allPaths=**} { allow read, write: if false; }',
@@ -409,25 +440,25 @@
         const sendWa = !!document.getElementById('autoDigestSendWa')?.checked;
         const leads = getScopedLeads();
         const c = core();
-        const hasAdmin = !!(typeof c.getAdminAuthToken === 'function' && c.getAdminAuthToken());
+        const hasToken = !!((typeof c.getAdminAuthToken === 'function' && c.getAdminAuthToken()) || (window.hafAuthToken && window.hafAuthToken.get()));
 
-        if (!hasAdmin) {
-            // Live client-side preview when tenant is viewing without IT Admin Bearer token
+        if (!hasToken) {
+            // Live client-side preview when viewing without a verified server Bearer token
             const today = (typeof c.todayStr === 'function' ? c.todayStr() : new Date().toISOString().slice(0, 10));
             const closed = new Set(['Disbursed', 'Rejected', 'Not Interested', 'Cancelled']);
             const overdue = leads.filter(l => !closed.has(l.status) && l.followDate && l.followDate < today).length;
             const dueToday = leads.filter(l => !closed.has(l.status) && l.followDate === today).length;
             const out = document.getElementById('autoDigestOutput');
             if (out) {
-                out.textContent = '🔔 Heritage CRM 9 AM Digest Preview (' + today + ')\nOverdue Follow-ups: ' + overdue + '\nDue Today: ' + dueToday + '\n(Automatic server dispatch runs via Cloud Function dailyFollowupReminder at 9:00 AM IST.)';
+                out.textContent = '🔔 Heritage CRM 9 AM Digest Preview (' + today + ')\nOverdue Follow-ups: ' + overdue + '\nDue Today: ' + dueToday + '\n(Spark-compatible: trigger daily via Render Cron / GitHub Actions calling POST /api/automation/daily-digest with X-Cron-Secret.)';
             }
-            setBoxStatus('autoWaStatus', 'info', 'Live preview generated! Cloud Function auto-runs daily at 9:00 AM IST once deployed.');
+            setBoxStatus('autoWaStatus', 'info', 'Live preview generated! Spark-compatible automation runs via Render/cron.');
             return;
         }
 
         setBoxStatus('autoWaStatus', 'info', 'Running 9 AM digest job...');
         try {
-            const resp = await fetch('/api/automation/daily-digest', {
+            const resp = await apiFetch('/api/automation/daily-digest', {
                 method: 'POST',
                 headers: authHeaders(),
                 body: JSON.stringify({ leads, recipientPhone: phone, sendWhatsApp: sendWa })
@@ -453,9 +484,9 @@
         }
         setBoxStatus('autoWaStatus', 'info', 'Sending via WhatsApp Business Cloud API...');
         try {
-            const resp = await fetch('/api/whatsapp/send', {
+            const resp = await apiFetch('/api/whatsapp/send', {
                 method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
+                headers: authHeaders(),
                 body: JSON.stringify({ to, message })
             });
             const data = await resp.json().catch(() => ({}));
@@ -494,8 +525,9 @@
         const out = document.getElementById('cibilResultArea');
         if (out) out.textContent = '';
         try {
-            const resp = await fetch('/api/cibil/eligibility-check', {
+            const resp = await apiFetch('/api/cibil/eligibility-check', {
                 method: 'POST',
+                skipAuth: true,
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify(payload)
             });
@@ -538,13 +570,13 @@
         const listEl = document.getElementById('autoWebhookEvents');
         if (!listEl) return;
         const c = core();
-        const token = typeof c.getAdminAuthToken === 'function' ? c.getAdminAuthToken() : '';
+        const token = (typeof c.getAdminAuthToken === 'function' && c.getAdminAuthToken()) || (window.hafAuthToken && window.hafAuthToken.get()) || '';
         if (!token) {
-            listEl.textContent = 'Webhook Endpoint: POST /api/webhooks/lender-status (HMAC-SHA256 header: X-Webhook-Signature). Live event feed dikhne ke liye IT Admin (/admin/) login use karein.';
+            listEl.textContent = 'Webhook Endpoint: POST /api/webhooks/lender-status (HMAC-SHA256 header: X-Webhook-Signature). Live event feed dikhne ke liye IT Admin (/admin/) ya Tenant Admin login use karein.';
             return;
         }
         try {
-            const resp = await fetch('/api/webhooks/events', { headers: authHeaders() });
+            const resp = await apiFetch('/api/webhooks/events', { headers: authHeaders() });
             const data = await resp.json().catch(() => ({}));
             if (!resp.ok) throw new Error(data.error || 'Could not load events.');
             listEl.textContent = '';

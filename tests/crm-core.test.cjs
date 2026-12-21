@@ -209,4 +209,83 @@ test('Live server security headers, health endpoint, and access boundaries', asy
     body: JSON.stringify({ password: 'test' })
   });
   assert.equal(crossOrigin.status, 403);
+
+  // Allowlisted GitHub Pages CORS & OPTIONS preflight work cleanly
+  const preflight = await fetch(`${base}/api/auth/login`, {
+    method: 'OPTIONS',
+    headers: {
+      Origin: 'https://crm.heritageautofinance.in',
+      'Access-Control-Request-Method': 'POST',
+      'Access-Control-Request-Headers': 'Content-Type, Authorization'
+    }
+  });
+  assert.equal(preflight.status, 204);
+  assert.equal(preflight.headers.get('access-control-allow-origin'), 'https://crm.heritageautofinance.in');
+
+  const allowedCorsGet = await fetch(`${base}/api/health`, {
+    headers: { Origin: 'https://cbprajapati663-beep.github.io' }
+  });
+  assert.equal(allowedCorsGet.status, 200);
+  assert.equal(allowedCorsGet.headers.get('access-control-allow-origin'), 'https://cbprajapati663-beep.github.io');
+
+  // Spark-compatible auth endpoints fail closed safely
+  const authStatus = await fetch(`${base}/api/auth/status`);
+  assert.equal(authStatus.status, 200);
+  const asJson = await authStatus.json();
+  assert.equal(asJson.sparkCompatible, true);
+  assert.equal(typeof asJson.serverAuthReady, 'boolean');
+
+  const unauthSession = await fetch(`${base}/api/auth/session`);
+  assert.equal(unauthSession.status, 401);
+
+  const unauthVerify = await fetch(`${base}/api/auth/verify-tenant-access`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tenantId: 'heritage auto finance' })
+  });
+  assert.equal(unauthVerify.status, 401);
+
+  const unauthUserPass = await fetch(`${base}/api/auth/change-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ oldPassword: 'a', newPassword: 'Password1' })
+  });
+  assert.equal(unauthUserPass.status, 401);
+
+  const authLoginUnconfigured = await fetch(`${base}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ loginId: 'heritage auto finance', password: 'test' })
+  });
+  assert.ok([401, 503].includes(authLoginUnconfigured.status));
+
+  const authLogout = await fetch(`${base}/api/auth/logout`, { method: 'POST' });
+  assert.equal(authLogout.status, 200);
+
+  // Runtime config served; render.yaml blocked
+  const rcRes = await fetch(`${base}/assets/js/runtime-config.js`);
+  assert.equal(rcRes.status, 200);
+  const renderYamlRes = await fetch(`${base}/render.yaml`);
+  assert.equal(renderYamlRes.status, 404);
+});
+
+test('runtime-config.js routes GitHub Pages to Render API and keeps local same-origin', () => {
+  const code = fs.readFileSync(path.join(ROOT, 'assets/js/runtime-config.js'), 'utf8');
+  const runForHost = (hostname) => {
+    const win = { location: { hostname } };
+    const doc = { querySelector: () => null };
+    vm.runInNewContext(code, { window: win, location: win.location, document: doc, URL, fetch: () => {} });
+    return win;
+  };
+  const prodWin = runForHost('crm.heritageautofinance.in');
+  assert.equal(prodWin.hafApiUrl('/api/health'), 'https://heritage-crm-new-test-api.onrender.com/api/health');
+
+  const ghWin = runForHost('cbprajapati663-beep.github.io');
+  assert.equal(ghWin.hafApiUrl('/api/auth/login'), 'https://heritage-crm-new-test-api.onrender.com/api/auth/login');
+
+  const localWin = runForHost('127.0.0.1');
+  assert.equal(localWin.hafApiUrl('/api/health'), '/api/health');
+
+  const rulesCode = fs.readFileSync(path.join(ROOT, 'firebase/firestore.rules'), 'utf8');
+  assert.ok(rulesCode.includes('isTenantMember(resource.data.tenantId)'));
 });

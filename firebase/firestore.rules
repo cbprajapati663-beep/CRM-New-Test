@@ -45,28 +45,28 @@ service cloud.firestore {
       return isTenantMember(tenantId) && role() in ['superadmin', 'tenant_admin', 'staff'];
     }
 
-    match /tenants/{tenantId} {
-      allow read: if isTenantMember(tenantId);
+    match /tenants/{tenantDocId} {
+      allow read: if isTenantMember(tenantDocId) || isTenantMember(resource.data.tenantId);
       allow create, delete: if isSuperAdmin();
       allow update: if isSuperAdmin() || (
-        isTenantAdmin(tenantId) &&
+        (isTenantAdmin(tenantDocId) || isTenantAdmin(resource.data.tenantId)) &&
         !request.resource.data.diff(resource.data).affectedKeys()
           .hasAny(['plan', 'status', 'expiryDate', 'features', 'maxStaff', 'maxBranches'])
       );
 
       match /staff/{staffId} {
-        allow read: if isTenantMember(tenantId);
-        allow create, update, delete: if isTenantAdmin(tenantId);
+        allow read: if isTenantMember(tenantDocId) || isTenantMember(get(/databases/$(database)/documents/tenants/$(tenantDocId)).data.tenantId);
+        allow create, update, delete: if isTenantAdmin(tenantDocId) || isTenantAdmin(get(/databases/$(database)/documents/tenants/$(tenantDocId)).data.tenantId);
       }
 
       match /branches/{branchId} {
-        allow read: if isTenantMember(tenantId);
-        allow create, update, delete: if isTenantAdmin(tenantId);
+        allow read: if isTenantMember(tenantDocId) || isTenantMember(get(/databases/$(database)/documents/tenants/$(tenantDocId)).data.tenantId);
+        allow create, update, delete: if isTenantAdmin(tenantDocId) || isTenantAdmin(get(/databases/$(database)/documents/tenants/$(tenantDocId)).data.tenantId);
       }
 
       match /reminders/{reminderId} {
-        allow read: if isTenantMember(tenantId);
-        allow write: if false; // Written exclusively by Cloud Functions
+        allow read: if isTenantMember(tenantDocId) || isTenantMember(get(/databases/$(database)/documents/tenants/$(tenantDocId)).data.tenantId);
+        allow write: if false; // Written exclusively by server/cron
       }
     }
 

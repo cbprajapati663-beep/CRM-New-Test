@@ -33,15 +33,20 @@ service firebase.storage {
     }
 
     function isAllowedDocumentType() {
-      return request.resource.contentType.matches('application/pdf') ||
-        request.resource.contentType.matches('image/(jpeg|jpg|png|webp)') ||
-        request.resource.contentType.matches('text/(plain|csv)') ||
-        request.resource.contentType.matches('application/vnd\\.openxmlformats-officedocument\\.(wordprocessingml\\.document|spreadsheetml\\.sheet)') ||
-        request.resource.contentType.matches('application/(msword|vnd\\.ms-excel)');
+      return request.resource != null &&
+        request.resource.contentType != null && (
+          request.resource.contentType.matches('application/pdf') ||
+          request.resource.contentType.matches('image/(jpeg|jpg|png|webp)') ||
+          request.resource.contentType.matches('text/(plain|csv)') ||
+          request.resource.contentType.matches('application/vnd\\.openxmlformats-officedocument\\.(wordprocessingml\\.document|spreadsheetml\\.sheet)') ||
+          request.resource.contentType.matches('application/(msword|vnd\\.ms-excel)')
+        );
     }
 
     function isValidDocumentSize() {
-      return request.resource.size > 0 && request.resource.size <= 15 * 1024 * 1024;
+      return request.resource != null &&
+        request.resource.size > 0 &&
+        request.resource.size <= 15 * 1024 * 1024;
     }
 
     // Matches app upload path:
