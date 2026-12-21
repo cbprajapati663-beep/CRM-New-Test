@@ -1,0 +1,496 @@
+/* Heritage FinTech Core — Upgrades Layer (Analytics, Encrypted Backup, Templates, Module Enhancements) */
+
+.haf-analytics-toolbar {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 12px;
+    margin-bottom: 16px;
+}
+
+.haf-analytics-controls {
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+}
+
+.haf-analytics-controls select,
+.haf-analytics-controls input[type="month"] {
+    background: #0f121a;
+    border: 1px solid var(--card-border, #242938);
+    color: #f3f4f6;
+    border-radius: 6px;
+    padding: 6px 10px;
+    font-size: 0.82rem;
+}
+
+.haf-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+    margin-bottom: 18px;
+}
+
+.haf-kpi-card {
+    background: linear-gradient(145deg, rgba(20, 23, 34, 0.96), rgba(13, 16, 24, 0.98));
+    border: 1px solid var(--card-border, #242938);
+    border-radius: 10px;
+    padding: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.haf-kpi-label {
+    font-size: 0.72rem;
+    text-transform: uppercase;
+    letter-spacing: 0.06em;
+    color: var(--text-muted, #9ca3af);
+    font-weight: 700;
+}
+
+.haf-kpi-val {
+    font-size: 1.35rem;
+    font-weight: 800;
+    color: #f9fafb;
+}
+
+.haf-kpi-val.gold { color: var(--primary, #d4af37); }
+.haf-kpi-val.green { color: var(--success, #10b981); }
+.haf-kpi-val.blue { color: var(--info, #38bdf8); }
+.haf-kpi-val.purple { color: #c084fc; }
+
+.haf-kpi-sub {
+    font-size: 0.72rem;
+    color: var(--text-muted, #9ca3af);
+}
+
+.haf-charts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+    gap: 16px;
+    margin-bottom: 16px;
+}
+
+.haf-chart-card {
+    background: #10131d;
+    border: 1px solid var(--card-border, #242938);
+    border-radius: 12px;
+    padding: 16px;
+    box-sizing: border-box;
+    min-width: 0;
+}
+
+.haf-chart-title {
+    font-size: 0.95rem;
+    font-weight: 800;
+    color: #f3f4f6;
+    margin: 0 0 4px 0;
+}
+
+.haf-chart-sub {
+    font-size: 0.75rem;
+    color: var(--text-muted, #9ca3af);
+    margin: 0 0 14px 0;
+}
+
+.haf-svg-chart {
+    width: 100%;
+    height: auto;
+    display: block;
+    overflow: visible;
+}
+
+.haf-funnel-list,
+.haf-rank-list {
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+}
+
+.haf-funnel-row {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.haf-funnel-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    font-size: 0.8rem;
+}
+
+.haf-funnel-name {
+    color: #e5e7eb;
+    font-weight: 600;
+}
+
+.haf-funnel-stat {
+    color: var(--text-muted, #9ca3af);
+    font-size: 0.75rem;
+    white-space: nowrap;
+}
+
+.haf-bar-track {
+    width: 100%;
+    height: 10px;
+    background: #1c2233;
+    border-radius: 999px;
+    overflow: hidden;
+}
+
+.haf-bar-fill {
+    height: 100%;
+    border-radius: 999px;
+    transition: width 0.35s ease;
+}
+
+.haf-empty-state {
+    text-align: center;
+    padding: 26px 12px;
+    color: var(--text-muted, #9ca3af);
+    font-size: 0.84rem;
+}
+
+/* Filter chip bars for Workflow & Disbursed Hub */
+.haf-chip-bar {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+    margin: 10px 0 14px 0;
+}
+
+.haf-chip {
+    background: #161b29;
+    border: 1px solid var(--card-border, #242938);
+    color: #cbd5e1;
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 0.76rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.haf-chip:hover {
+    border-color: var(--primary, #d4af37);
+    color: #fff;
+}
+
+.haf-chip.active {
+    background: rgba(212, 175, 55, 0.16);
+    border-color: var(--primary, #d4af37);
+    color: var(--primary, #d4af37);
+}
+
+/* EMI Principal vs Interest stacked bar + Amortization table */
+.haf-emi-split-wrap {
+    margin-top: 14px;
+}
+
+.haf-emi-split-bar {
+    display: flex;
+    height: 12px;
+    width: 100%;
+    border-radius: 999px;
+    overflow: hidden;
+    background: #1c2233;
+    border: 1px solid var(--card-border, #242938);
+}
+
+.haf-emi-principal-seg {
+    background: linear-gradient(90deg, #10b981, #34d399);
+    height: 100%;
+}
+
+.haf-emi-interest-seg {
+    background: linear-gradient(90deg, #d4af37, #f59e0b);
+    height: 100%;
+}
+
+.haf-emi-legend {
+    display: flex;
+    justify-content: space-between;
+    font-size: 0.74rem;
+    color: var(--text-muted, #9ca3af);
+    margin-top: 6px;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.haf-emi-dot {
+    display: inline-block;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+    margin-right: 5px;
+}
+
+.haf-amort-toggle {
+    margin-top: 12px;
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+}
+
+.haf-amort-table-wrap {
+    margin-top: 10px;
+    max-height: 220px;
+    overflow: auto;
+    border: 1px solid var(--card-border, #242938);
+    border-radius: 8px;
+}
+
+.haf-amort-table-wrap table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.76rem;
+}
+
+.haf-amort-table-wrap th,
+.haf-amort-table-wrap td {
+    padding: 6px 8px;
+    border-bottom: 1px solid #1e2433;
+    text-align: right;
+    white-space: nowrap;
+}
+
+.haf-amort-table-wrap th:first-child,
+.haf-amort-table-wrap td:first-child {
+    text-align: left;
+}
+
+/* Dealer Top Summary Banner */
+.haf-summary-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(175px, 1fr));
+    gap: 10px;
+    margin: 12px 0;
+}
+
+.haf-summary-box {
+    background: #10131d;
+    border: 1px solid var(--card-border, #242938);
+    border-radius: 9px;
+    padding: 10px 12px;
+}
+
+.haf-summary-box small {
+    display: block;
+    color: var(--text-muted, #9ca3af);
+    font-size: 0.7rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+}
+
+.haf-summary-box strong {
+    font-size: 1rem;
+    color: #f3f4f6;
+}
+
+/* Upgrade Modals (Backup & Restore, Templates) */
+.haf-modal-overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.78);
+    z-index: 20050;
+    align-items: center;
+    justify-content: center;
+    padding: 14px;
+    box-sizing: border-box;
+}
+
+.haf-modal-card {
+    width: 100%;
+    max-width: 720px;
+    max-height: 92vh;
+    overflow: auto;
+    background: #111827;
+    border: 1px solid var(--primary, #d4af37);
+    border-radius: 14px;
+    padding: 20px;
+    box-sizing: border-box;
+    box-shadow: 0 24px 80px rgba(0, 0, 0, 0.55);
+}
+
+.haf-modal-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    margin-bottom: 14px;
+}
+
+.haf-modal-head h2 {
+    margin: 0;
+    font-size: 1.15rem;
+    color: var(--primary, #d4af37);
+}
+
+.haf-modal-head p {
+    margin: 4px 0 0;
+    font-size: 0.8rem;
+    color: var(--text-muted, #9ca3af);
+}
+
+.haf-section-card {
+    background: #0d121e;
+    border: 1px solid var(--card-border, #242938);
+    border-radius: 10px;
+    padding: 14px;
+    margin-bottom: 12px;
+}
+
+.haf-section-card h3 {
+    margin: 0 0 8px;
+    font-size: 0.92rem;
+    color: #e5e7eb;
+}
+
+.haf-field-row {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+    gap: 10px;
+    margin-bottom: 10px;
+}
+
+.haf-field-label {
+    display: block;
+    font-size: 0.76rem;
+    color: var(--text-muted, #9ca3af);
+    margin-bottom: 4px;
+    font-weight: 600;
+}
+
+.haf-input,
+.haf-textarea,
+.haf-select {
+    width: 100%;
+    box-sizing: border-box;
+    background: #141926;
+    border: 1px solid #2b3245;
+    color: #f3f4f6;
+    border-radius: 7px;
+    padding: 8px 10px;
+    font-size: 0.84rem;
+    font-family: inherit;
+}
+
+.haf-textarea {
+    min-height: 128px;
+    resize: vertical;
+    line-height: 1.45;
+}
+
+.haf-status-msg {
+    margin-top: 10px;
+    padding: 9px 12px;
+    border-radius: 8px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    display: none;
+}
+
+.haf-status-msg.info {
+    display: block;
+    background: rgba(56, 189, 248, 0.12);
+    border: 1px solid rgba(56, 189, 248, 0.4);
+    color: #7dd3fc;
+}
+
+.haf-status-msg.ok {
+    display: block;
+    background: rgba(16, 185, 129, 0.12);
+    border: 1px solid rgba(16, 185, 129, 0.4);
+    color: #6ee7b7;
+}
+
+.haf-status-msg.err {
+    display: block;
+    background: rgba(239, 68, 68, 0.12);
+    border: 1px solid rgba(239, 68, 68, 0.4);
+    color: #fca5a5;
+}
+
+.haf-token-bar {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 5px;
+    margin: 8px 0 10px;
+}
+
+.haf-token-btn {
+    background: #1a2133;
+    border: 1px solid #2d3752;
+    color: #93c5fd;
+    border-radius: 6px;
+    padding: 3px 8px;
+    font-size: 0.72rem;
+    font-family: monospace;
+    cursor: pointer;
+}
+
+.haf-token-btn:hover {
+    border-color: #38bdf8;
+    color: #fff;
+}
+
+.haf-preview-box {
+    background: #090d16;
+    border: 1px dashed #334155;
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-size: 0.82rem;
+    color: #e2e8f0;
+    white-space: pre-wrap;
+    line-height: 1.45;
+    max-height: 180px;
+    overflow: auto;
+}
+
+.haf-btn-row {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: center;
+    margin-top: 10px;
+}
+
+.haf-toast-wrap {
+    position: fixed;
+    right: 16px;
+    bottom: 16px;
+    z-index: 30000;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-width: 340px;
+}
+
+.haf-toast {
+    background: #111827;
+    border: 1px solid var(--primary, #d4af37);
+    color: #f3f4f6;
+    padding: 10px 14px;
+    border-radius: 10px;
+    font-size: 0.82rem;
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+}
+
+@media (max-width: 768px) {
+    .haf-charts-grid {
+        grid-template-columns: 1fr;
+    }
+    .haf-kpi-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .haf-modal-card {
+        padding: 14px;
+    }
+}

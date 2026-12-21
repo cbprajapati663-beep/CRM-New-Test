@@ -9,6 +9,7 @@
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#0b1728">
     <link rel="stylesheet" href="assets/css/styles.css?v=responsive-audit-20261026-1">
+    <link rel="stylesheet" href="assets/css/upgrades.css?v=20261221-1">
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-storage-compat.js"></script>
@@ -33,9 +34,14 @@
                 <input type="text" id="loginUserId" placeholder="e.g. heritage auto finance" value="heritage auto finance" required>
             </div>
             <div class="form-group" style="text-align:left;">
-                <label>Password</label>
-                <input type="password" id="loginPassword" placeholder="Enter secure password" required>
+                <label id="authLabelPassword">Password</label>
+                <input type="password" id="loginPassword" placeholder="Enter secure password" autocomplete="current-password" required>
             </div>
+            <div class="form-group" style="text-align:left; display:none;" id="authConfirmPasswordGroup">
+                <label>Confirm Master Password</label>
+                <input type="password" id="loginConfirmPassword" placeholder="Re-enter new master password" autocomplete="new-password">
+            </div>
+            <div id="adminSetupBanner" style="display:none; background:rgba(212,175,55,0.12); border:1px solid var(--primary); color:#fde68a; font-size:0.74rem; line-height:1.45; padding:8px 10px; border-radius:8px; margin-bottom:10px; text-align:left;"></div>
             <div id="loginError" style="color:var(--danger); font-size:0.75rem; margin-bottom:10px; display:none;">Invalid credentials!</div>
             <button type="submit" class="btn-submit" id="authSubmitBtn">Launch Portal</button>
         </form>
@@ -57,7 +63,8 @@
         <button class="btn-action" style="background:#0f766e;color:#fff;font-weight:700;" onclick="downloadCRMBackup()">🛡️ Backup Data</button>
         <button class="btn-action" style="background:#7c3aed;color:#fff;font-weight:800;" onclick="openManagementHub()">🧭 Management & Reports</button>
         <button id="btnChangeMyPass" class="btn-action" style="background:#38bdf8; color:#000; font-weight:700;" onclick="openChangeMyPasswordModal()">🔑 Change Password</button>
-        <button class="btn-action" type="button" disabled aria-disabled="true" style="background:#374151;color:#9ca3af;font-weight:700;cursor:not-allowed;opacity:.75;" title="Documents feature temporarily disabled">📁 Documents (Coming Soon)</button>
+        <button class="btn-action" type="button" id="btnOpenDocuments" onclick="openDocumentTracker()" style="background:#0ea5e9;color:#082f49;font-weight:700;" title="Open Customer Document Checklist & Tracker">📁 Documents</button>
+        <button class="btn-action" type="button" id="btnOpenTemplates" onclick="openMessageTemplatesModal()" style="background:#16a34a;color:#fff;font-weight:700;" title="WhatsApp & Email Message Templates">💬 Templates</button>
         
         <button class="btn-action" style="background:#d4af37;color:#111;font-weight:700;" onclick="openEmiCalculator()">🧮 EMI Calculator</button>
         <button class="btn-action" style="background:#38bdf8;color:#082f49;font-weight:700;" onclick="openAffordabilityCalculator()">📊 Loan Affordability</button>
@@ -79,6 +86,7 @@
     <button class="tab-link" id="tabFollowups" onclick="switchView('followups')">🔔 Today's Follow-ups <span class="tab-badge" id="badge-followup-count">0</span></button>
     <button class="tab-link" id="tabDataHealth" onclick="switchView('datahealth')">🩺 Data Health <span class="tab-badge" id="badge-datahealth-count">0</span></button>
     <button class="tab-link" id="tabWorkflow" onclick="switchView('workflow')">⚙️ Smart Workflow <span class="tab-badge" id="badge-workflow-count">0</span></button>
+    <button class="tab-link" id="tabAnalytics" onclick="switchView('analytics')">📈 Analytics & Insights</button>
 </div>
 
 <!-- Operational Stats Bar -->
@@ -326,6 +334,59 @@
     </div>
 </div>
 
+<!-- VIEW: Analytics & Visual Insights -->
+<div id="view-analytics" style="display:none;">
+    <div class="panel">
+        <div class="haf-analytics-toolbar">
+            <div>
+                <div class="panel-title">📈 Analytics & Visual Insights</div>
+                <div style="color:var(--text-muted);font-size:.8rem;margin-top:4px;">6-month disbursement trend, pipeline funnel, top banks aur top dealer/partner performance.</div>
+            </div>
+            <div class="haf-analytics-controls">
+                <select id="analyticsScopeFilter" onchange="renderAnalyticsDashboard()" aria-label="Analytics Scope">
+                    <option value="month">Selected Month</option>
+                    <option value="all">All Time</option>
+                </select>
+                <input type="month" id="analyticsMonthFilter" onchange="renderAnalyticsDashboard()" aria-label="Analytics Month">
+                <button type="button" class="btn-action" onclick="renderAnalyticsDashboard()">↻ Refresh</button>
+                <button type="button" class="btn-action" style="background:#0f766e;color:#fff;" onclick="exportAnalyticsSummaryCSV()">📥 Export CSV</button>
+            </div>
+        </div>
+        <div id="analyticsContentArea">
+            <div class="haf-kpi-grid">
+                <div class="haf-kpi-card"><span class="haf-kpi-label">Total Leads</span><span class="haf-kpi-val" id="an-total-leads">0</span><span class="haf-kpi-sub">Selected scope</span></div>
+                <div class="haf-kpi-card"><span class="haf-kpi-label">Disbursed Files</span><span class="haf-kpi-val green" id="an-disbursed-count">0</span><span class="haf-kpi-sub">Closed loans</span></div>
+                <div class="haf-kpi-card"><span class="haf-kpi-label">Disbursed Volume</span><span class="haf-kpi-val gold" id="an-disbursed-amt">₹0</span><span class="haf-kpi-sub" id="an-disbursed-amt-sub">₹0</span></div>
+                <div class="haf-kpi-card"><span class="haf-kpi-label">Conversion Rate</span><span class="haf-kpi-val blue" id="an-conversion-rate">0.0%</span><span class="haf-kpi-sub">Lead → Disbursed</span></div>
+                <div class="haf-kpi-card"><span class="haf-kpi-label">Avg Ticket Size</span><span class="haf-kpi-val purple" id="an-avg-ticket">₹0</span><span class="haf-kpi-sub">Per disbursed file</span></div>
+                <div class="haf-kpi-card"><span class="haf-kpi-label">Pending Hold</span><span class="haf-kpi-val" style="color:var(--danger);" id="an-hold-pending">₹0</span><span class="haf-kpi-sub">Hold Kept</span></div>
+            </div>
+            <div class="haf-charts-grid">
+                <div class="haf-chart-card">
+                    <h3 class="haf-chart-title">📊 6-Month Disbursement Trend</h3>
+                    <p class="haf-chart-sub">Approved/disbursed loan volume aur closed files count</p>
+                    <div id="anChartTrend"></div>
+                </div>
+                <div class="haf-chart-card">
+                    <h3 class="haf-chart-title">🔻 Pipeline Status Funnel</h3>
+                    <p class="haf-chart-sub">Stage-wise lead distribution aur share %</p>
+                    <div id="anChartFunnel" class="haf-funnel-list"></div>
+                </div>
+                <div class="haf-chart-card">
+                    <h3 class="haf-chart-title">🏦 Top Banks / NBFCs</h3>
+                    <p class="haf-chart-sub">Highest disbursed volume ke hisaab se top financiers</p>
+                    <div id="anChartBanks" class="haf-rank-list"></div>
+                </div>
+                <div class="haf-chart-card">
+                    <h3 class="haf-chart-title">🤝 Top Dealers / Partners</h3>
+                    <p class="haf-chart-sub">Disbursed volume aur lead contribution leaderboard</p>
+                    <div id="anChartDealers" class="haf-rank-list"></div>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
 <!-- VIEW: CRM Data Health -->
 <div id="view-datahealth" style="display:none;">
     <div class="panel">
@@ -334,7 +395,10 @@
                 <div class="panel-title">🩺 CRM Data Health & Duplicate Check</div>
                 <div style="color:var(--text-muted);font-size:.8rem;margin-top:4px;">Current tenant ke records mein missing details, duplicate mobile/vehicle number aur overdue follow-up check karein.</div>
             </div>
-            <button class="btn-action" onclick="renderDataHealth()">↻ Refresh Scan</button>
+            <div style="display:flex;gap:8px;flex-wrap:wrap;">
+                <button class="btn-action" onclick="renderDataHealth()">↻ Refresh Scan</button>
+                <button class="btn-action" style="background:#0f766e;color:#fff;" onclick="exportDataHealthCSV()">📥 Export CSV</button>
+            </div>
         </div>
         <div class="dashboard-grid" style="margin:12px 0;">
             <div class="metric-card"><div class="metric-title">Records Scanned</div><div class="metric-value" id="dh-scanned">0</div></div>
@@ -344,8 +408,8 @@
         </div>
         <div class="table-responsive">
             <table>
-                <thead><tr><th>Issue</th><th>Customer</th><th>Mobile</th><th>Vehicle No.</th><th>Lead Status</th><th>Details</th></tr></thead>
-                <tbody id="dataHealthTableBody"><tr><td colspan="6" style="text-align:center;padding:18px;color:var(--text-muted);">Scan start karne ke liye Refresh Scan dabayein.</td></tr></tbody>
+                <thead><tr><th>Issue</th><th>Customer</th><th>Mobile</th><th>Vehicle No.</th><th>Lead Status</th><th>Details</th><th>Action</th></tr></thead>
+                <tbody id="dataHealthTableBody"><tr><td colspan="7" style="text-align:center;padding:18px;color:var(--text-muted);">Scan start karne ke liye Refresh Scan dabayein.</td></tr></tbody>
             </table>
         </div>
     </div>
@@ -360,6 +424,13 @@
       <div class="metric-card"><div class="metric-title">Due Today</div><div class="metric-value" id="wf-today">0</div></div>
       <div class="metric-card"><div class="metric-title">Documents Pending</div><div class="metric-value" id="wf-docs">0</div></div>
       <div class="metric-card"><div class="metric-title">No Follow-up Scheduled</div><div class="metric-value" id="wf-unscheduled">0</div></div>
+    </div>
+    <div id="workflowFilterChips" class="haf-chip-bar" role="group" aria-label="Filter workflow actions">
+      <button type="button" class="haf-chip active" data-wf-filter="all" onclick="setWorkflowFilter('all')">All Tasks</button>
+      <button type="button" class="haf-chip" data-wf-filter="overdue" onclick="setWorkflowFilter('overdue')">⚠️ Overdue</button>
+      <button type="button" class="haf-chip" data-wf-filter="today" onclick="setWorkflowFilter('today')">📅 Due Today</button>
+      <button type="button" class="haf-chip" data-wf-filter="docs" onclick="setWorkflowFilter('docs')">📁 Documents</button>
+      <button type="button" class="haf-chip" data-wf-filter="schedule" onclick="setWorkflowFilter('schedule')">🗓️ Unscheduled</button>
     </div>
     <div class="table-responsive"><table><thead><tr><th>Priority</th><th>Suggested Action</th><th>Customer</th><th>Mobile</th><th>Status</th><th>Follow-up</th><th>Action</th></tr></thead><tbody id="smartWorkflowBody"><tr><td colspan="7" style="text-align:center;padding:18px;color:var(--text-muted);">Workflow scan loading...</td></tr></tbody></table></div>
   </div>
@@ -378,11 +449,19 @@
                     <input type="month" id="disbursedMonthFilter" onchange="onReportingMonthChanged('disbursedMonthFilter')" style="width:150px; padding:5px 8px;">
                 </div>
                 <button class="btn-action" onclick="document.getElementById('disbursedMonthFilter').value=''; renderDisbursedHubTable();">All Months</button>
+                <button type="button" class="btn-action" style="background:#0f766e;color:#fff;" onclick="exportDisbursedCSV()">📥 Export CSV</button>
                 <div style="background:#1e2433; border:1px solid var(--danger); padding:6px 14px; border-radius:8px;">
                     <span style="font-size:0.75rem; color:var(--text-muted);">Hold Pending: </span>
                     <strong style="color:var(--danger); font-size:1rem;" id="tab-total-hold">₹0</strong>
                 </div>
             </div>
+        </div>
+        <div id="disbursedFilterChips" class="haf-chip-bar" role="group" aria-label="Filter disbursed files">
+            <button type="button" class="haf-chip active" data-disb-filter="all" onclick="setDisbursedHoldFilter('all')">All Disbursed</button>
+            <button type="button" class="haf-chip" data-disb-filter="hold_kept" onclick="setDisbursedHoldFilter('hold_kept')">🔒 Hold Kept</button>
+            <button type="button" class="haf-chip" data-disb-filter="released" onclick="setDisbursedHoldFilter('released')">✅ Hold Released</button>
+            <button type="button" class="haf-chip" data-disb-filter="rto_pending" onclick="setDisbursedHoldFilter('rto_pending')">⏳ RTO Pending</button>
+            <button type="button" class="haf-chip" data-disb-filter="rto_completed" onclick="setDisbursedHoldFilter('rto_completed')">🏁 RTO Completed</button>
         </div>
 
         <div class="table-responsive">
@@ -422,11 +501,18 @@
                     <option value="All">All Dealers / Partners</option>
                 </select>
                 <button class="btn-action" onclick="openDealerStatementModal()" style="background:#a855f7; color:#000; font-weight:700;">📄 View & Print PDF Statement</button>
+                <button type="button" class="btn-action" style="background:#0f766e;color:#fff;" onclick="exportDealerLedgerCSV()">📥 Export CSV</button>
                 <div style="background:#1e2433; border:1px solid #a855f7; padding:6px 14px; border-radius:8px;">
                     <span style="font-size:0.75rem; color:var(--text-muted);">Total Dealer Payable Cut: </span>
                     <strong style="color:#c084fc; font-size:1.1rem;" id="tab-dealer-payout-total">₹0</strong>
                 </div>
             </div>
+        </div>
+        <div id="dealerSummaryStrip" class="haf-summary-strip">
+            <div class="haf-summary-box"><small>Top Partner</small><strong id="dl-top-partner" style="color:#c084fc;">—</strong></div>
+            <div class="haf-summary-box"><small>Total Files</small><strong id="dl-total-files">0</strong></div>
+            <div class="haf-summary-box"><small>Disbursed Volume</small><strong id="dl-total-volume" style="color:var(--primary);">₹0</strong></div>
+            <div class="haf-summary-box"><small>Avg Dealer Cut / File</small><strong id="dl-avg-cut">₹0</strong></div>
         </div>
 
         <div class="table-responsive">
@@ -462,6 +548,7 @@
                     <input type="month" id="payoutMonthFilter" onchange="renderPayoutDeskTable()" style="width:150px; padding:5px 8px;">
                 </div>
                 <button class="btn-action" onclick="document.getElementById('payoutMonthFilter').value=''; renderPayoutDeskTable();">All Months</button>
+                <button type="button" class="btn-action" style="background:#0f766e;color:#fff;" onclick="exportPayoutsCSV()">📥 Export CSV</button>
                 <button class="btn-action" onclick="openPayoutSecurityModal()">🔑 Password Settings</button>
                 <button class="btn-action" onclick="lockPayoutDesk()">🔒 Lock Desk</button>
             </div>
@@ -483,6 +570,10 @@
             <div class="metric-card" style="border-color: rgba(56,189,248,0.4);">
                 <div class="metric-title">Received in Bank</div>
                 <div class="metric-value" style="color:var(--info);" id="sec-received-payout">₹0</div>
+            </div>
+            <div class="metric-card" style="border-color: rgba(168,85,247,0.4);">
+                <div class="metric-title">Net Profit Margin</div>
+                <div class="metric-value" style="color:#c084fc;" id="sec-margin-pct">0.0%</div>
             </div>
         </div>
 
@@ -542,6 +633,7 @@
             <button type="button" class="btn-quick" onclick="enableDailyFollowupReminder()">🗓️ Enable Daily Reminder (9 AM)</button>
             <button type="button" class="btn-quick" onclick="disableDailyFollowupReminder()">⏹️ Disable Daily Reminder</button>
             <button type="button" class="btn-quick" onclick="exportFollowupsCSV()">📥 Export Filtered CSV</button>
+            <button type="button" class="btn-quick" style="background:#16a34a;color:#fff;" onclick="openMessageTemplatesModal()">💬 Message Templates</button>
         </div>
         <div class="table-responsive">
             <table>
@@ -807,8 +899,8 @@
                 </div>
             </div>
             <div class="form-group">
-                <label>Login Password *</label>
-                <input type="text" id="t_password" placeholder="Set secure password" required>
+                <label>Login Password <span id="t_passwordRequiredMark">*</span></label>
+                <input type="password" id="t_password" autocomplete="new-password" placeholder="Min 8 chars (letter + number); blank keeps current when editing">
             </div>
             <div class="form-group">
                 <label>Subscription Plan</label>
@@ -1046,7 +1138,7 @@
 <div id="dealerStatementModal" class="modal-overlay">
     <div class="modal-card" style="max-width: 780px;">
         <div style="display:flex; justify-content:space-between; margin-bottom:12px;">
-            <button class="btn-action" style="background:#10b981; color:#000;" onclick="printSelectedDocument('printableDOArea')">🖨️ Print / Save as PDF</button>
+            <button class="btn-action" style="background:#10b981; color:#000;" onclick="printSelectedDocument('printableDealerArea')">🖨️ Print / Save as PDF</button>
             <button class="btn-action" onclick="closeDealerStatementModal()">✕ Close</button>
         </div>
         
@@ -1324,6 +1416,26 @@
                 <div><small>Total Interest</small><div id="emiTotalInterest" style="font-weight:700;">₹0</div></div>
                 <div><small>Total Repayment</small><div id="emiTotalPayment" style="font-weight:700;">₹0</div></div>
             </div>
+            <div id="emiEnhancedWrap" class="haf-emi-split-wrap" style="display:none;">
+                <div class="haf-emi-split-bar" aria-label="Principal versus interest breakdown">
+                    <div id="emiPrincipalSeg" class="haf-emi-principal-seg" style="width:70%;"></div>
+                    <div id="emiInterestSeg" class="haf-emi-interest-seg" style="width:30%;"></div>
+                </div>
+                <div class="haf-emi-legend">
+                    <span><span class="haf-emi-dot" style="background:#10b981;"></span><span id="emiPrincipalPctLbl">Principal: 0%</span></span>
+                    <span><span class="haf-emi-dot" style="background:#f59e0b;"></span><span id="emiInterestPctLbl">Interest: 0%</span></span>
+                </div>
+                <div class="haf-amort-toggle">
+                    <button type="button" class="btn-quick" id="btnToggleAmort" onclick="toggleEmiAmortization()">📅 View Yearly Schedule</button>
+                    <button type="button" class="btn-quick btn-wa" onclick="shareEmiQuoteWhatsApp()">💬 Share Quote on WhatsApp</button>
+                </div>
+                <div id="emiAmortTableWrap" class="haf-amort-table-wrap" style="display:none;">
+                    <table>
+                        <thead><tr><th>Year</th><th>Principal</th><th>Interest</th><th>Balance</th></tr></thead>
+                        <tbody id="emiAmortTableBody"></tbody>
+                    </table>
+                </div>
+            </div>
         </div>
         <p style="font-size:.78rem;color:var(--text-muted);margin:14px 0 0;">Estimate only. Actual EMI may vary due to lender terms, fees, insurance, and rounding.</p>
     </div>
@@ -1383,7 +1495,7 @@
    <button type="button" class="btn-action" onclick="exportDocumentChecklist()">📄 Export Checklist CSV</button>
    <button type="button" class="btn-action" onclick="closeDocumentTracker()">Close</button>
   </div>
-  <p style="font-size:.76rem;color:var(--text-muted);margin:12px 0 0;">PDF, JPG/JPEG, PNG, WEBP, Word, Excel, TXT aur CSV files (max 15 MB/file). “Aadhaar Card” aur “Other” category mein multiple files ek saath select kar sakte hain. Upload pehle Firebase Cloud mein save hoga; cloud upload fail hone par file isi device/browser ke local storage mein save ho sakti hai. Local files doosre device par sync nahi hoti. Share checkbox optional hai: agar koi checkbox select nahi hai to sabhi uploaded documents share ke liye select honge. Share mein ek file original format mein jaayegi; multiple files ZIP ban kar share hongi. Agar device file-sharing support nahi karta, file/ZIP download hogi. Cloud access Firebase Storage rules aur permissions par depend karta hai.</p>
+  <p style="font-size:.76rem;color:var(--text-muted);margin:12px 0 0;">PDF, JPG/JPEG, PNG, WEBP, Word, Excel, TXT aur CSV files (max 15 MB/file). “Aadhaar Card” aur “Other” category mein multiple files ek saath select kar sakte hain. Security ke liye customer document uploads Firebase Cloud Storage mein hi save hote hain (device par unencrypted fallback disabled hai). Share checkbox optional hai: agar koi checkbox select nahi hai to sabhi uploaded documents share ke liye select honge. Ek file original format mein aur multiple files ZIP ban kar share/download hongi. Cloud access Firebase Storage rules aur authentication par depend karta hai.</p>
  </div>
 </div>
 
@@ -1507,7 +1619,113 @@
 })();
 </script>
 
+<!-- Encrypted Backup & Safe Restore Center -->
+<div id="backupRestoreModal" class="haf-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="brModalTitle">
+    <div class="haf-modal-card">
+        <div class="haf-modal-head">
+            <div>
+                <h2 id="brModalTitle">🛡️ Encrypted Backup & Safe Restore Center</h2>
+                <p id="brScopeSummary">AES-256 encrypted backup (.hafenc.json) aur duplicate-safe restore preview.</p>
+            </div>
+            <button type="button" class="btn-quick" onclick="closeBackupRestoreModal()" aria-label="Close backup modal">✕</button>
+        </div>
+
+        <div class="haf-section-card">
+            <h3>📤 Export Backup</h3>
+            <label class="haf-field-label" for="brEncryptPassword">Encryption Passphrase (min 8 chars — Recommended)</label>
+            <input id="brEncryptPassword" type="password" class="haf-input" autocomplete="new-password" placeholder="Strong passphrase enter karein (e.g. Haf#2026!Safe)">
+            <div class="haf-btn-row">
+                <button type="button" class="btn-action" style="background:#0f766e;color:#fff;font-weight:800;" onclick="exportEncryptedBackup()">🔒 Download Encrypted Backup (.hafenc.json)</button>
+                <button type="button" class="btn-action" onclick="exportPlainJsonBackup()">📄 Download Plain JSON</button>
+            </div>
+            <div id="brExportStatus" class="haf-status-msg" role="status" aria-live="polite"></div>
+        </div>
+
+        <div class="haf-section-card">
+            <h3>📥 Restore / Import Backup (Safe Preview)</h3>
+            <div class="haf-field-row">
+                <div>
+                    <label class="haf-field-label" for="brImportFile">Select Backup File (.hafenc.json / .json)</label>
+                    <input id="brImportFile" type="file" accept=".json,.hafenc.json,application/json" class="haf-input">
+                </div>
+                <div>
+                    <label class="haf-field-label" for="brDecryptPassword">Passphrase (only for .hafenc.json)</label>
+                    <input id="brDecryptPassword" type="password" class="haf-input" autocomplete="off" placeholder="Backup decrypt passphrase">
+                </div>
+            </div>
+            <div class="haf-btn-row">
+                <button type="button" class="btn-action" style="background:#38bdf8;color:#082f49;font-weight:800;" onclick="previewBackupRestoreFile()">🔍 Verify & Preview File</button>
+            </div>
+            <div id="brImportStatus" class="haf-status-msg" role="status" aria-live="polite"></div>
+            <div id="brRestorePreview" style="display:none;margin-top:12px;">
+                <div id="brPreviewDetails" class="haf-preview-box"></div>
+                <label style="display:flex;align-items:center;gap:8px;margin-top:10px;font-size:0.82rem;color:#e5e7eb;cursor:pointer;">
+                    <input id="brSkipDuplicates" type="checkbox" checked> Skip records matching existing docId or 10-digit mobile number (Recommended)
+                </label>
+                <div class="haf-btn-row">
+                    <button type="button" class="btn-action" style="background:var(--primary);color:#111;font-weight:800;" onclick="executeBackupRestore()">✅ Restore Safely to CRM</button>
+                </div>
+            </div>
+        </div>
+    </div>
+</div>
+
+<!-- WhatsApp & Email Message Template Center -->
+<div id="messageTemplatesModal" class="haf-modal-overlay" role="dialog" aria-modal="true" aria-labelledby="tplModalTitle">
+    <div class="haf-modal-card">
+        <div class="haf-modal-head">
+            <div>
+                <h2 id="tplModalTitle">💬 WhatsApp & Email Template Center</h2>
+                <p>Ready-to-send auto finance templates — customer & pending docs auto-fill ho jayenge.</p>
+            </div>
+            <button type="button" class="btn-quick" onclick="closeMessageTemplatesModal()" aria-label="Close templates modal">✕</button>
+        </div>
+
+        <div class="haf-section-card">
+            <div class="haf-field-row">
+                <div>
+                    <label class="haf-field-label" for="tplLeadSelect">Select Customer / Lead</label>
+                    <select id="tplLeadSelect" class="haf-select" onchange="refreshTemplatePreview()"></select>
+                </div>
+                <div>
+                    <label class="haf-field-label" for="tplPresetSelect">Template Preset</label>
+                    <select id="tplPresetSelect" class="haf-select" onchange="onTemplateSelectionChange()"></select>
+                </div>
+            </div>
+            <label class="haf-field-label" for="tplSubjectInput">Email Subject</label>
+            <input id="tplSubjectInput" type="text" class="haf-input" oninput="refreshTemplatePreview()">
+            <div class="haf-token-bar" aria-label="Insert dynamic placeholders">
+                <button type="button" class="haf-token-btn" onclick="insertTemplateToken('{{name}}')">{{name}}</button>
+                <button type="button" class="haf-token-btn" onclick="insertTemplateToken('{{vehicle}}')">{{vehicle}}</button>
+                <button type="button" class="haf-token-btn" onclick="insertTemplateToken('{{loanAmount}}')">{{loanAmount}}</button>
+                <button type="button" class="haf-token-btn" onclick="insertTemplateToken('{{followDate}}')">{{followDate}}</button>
+                <button type="button" class="haf-token-btn" onclick="insertTemplateToken('{{pendingDocs}}')">{{pendingDocs}}</button>
+                <button type="button" class="haf-token-btn" onclick="insertTemplateToken('{{bank}}')">{{bank}}</button>
+                <button type="button" class="haf-token-btn" onclick="insertTemplateToken('{{agency}}')">{{agency}}</button>
+            </div>
+            <label class="haf-field-label" for="tplBodyInput">Message Body</label>
+            <textarea id="tplBodyInput" class="haf-textarea" oninput="refreshTemplatePreview()"></textarea>
+            <div class="haf-btn-row">
+                <button type="button" class="btn-action" style="background:var(--primary);color:#111;font-weight:700;" onclick="saveCurrentTemplate()">💾 Save Template</button>
+                <button type="button" class="btn-action" onclick="resetTemplatesToDefault()">↺ Reset Defaults</button>
+            </div>
+        </div>
+
+        <div class="haf-section-card">
+            <h3>👁️ Live Message Preview</h3>
+            <div id="tplLivePreview" class="haf-preview-box"></div>
+            <div class="haf-btn-row">
+                <button type="button" class="btn-action" style="background:#16a34a;color:#fff;font-weight:800;" onclick="sendTemplateWhatsApp()">💬 Open in WhatsApp</button>
+                <button type="button" class="btn-action" style="background:#38bdf8;color:#082f49;font-weight:800;" onclick="sendTemplateEmail()">✉️ Open Email</button>
+                <button type="button" class="btn-action" onclick="copyTemplateMessage()">📋 Copy Text</button>
+            </div>
+            <div id="tplStatusMsg" class="haf-status-msg" role="status" aria-live="polite"></div>
+        </div>
+    </div>
+</div>
+
 <script src="assets/js/app.js?v=role-default-zero-access-fix-20261026-1"></script>
+<script src="assets/js/crm-upgrades.js?v=20261221-1"></script>
 <script>
   // Keep the public CRM URL client-only; expose the IT Admin login only at /admin/.
   (function () {

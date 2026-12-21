@@ -67,13 +67,109 @@
     }
     preventPastOperationalDates();
 
+    // Server-verified IT Admin session state kept strictly in memory (never in localStorage).
+    let adminAuthToken = null;
+    let adminSessionUser = null;
+    let adminAuthStatus = { configured: true, envManaged: false, resetEnabled: false, loaded: false };
+
+    function timingSafeEqualHex(a, b) {
+        const sa = String(a || '');
+        const sb = String(b || '');
+        if (!sa || sa.length !== sb.length) return false;
+        let diff = 0;
+        for (let i = 0; i < sa.length; i++) diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+        return diff === 0;
+    }
+
+    async function verifyTenantPassword(password, tenant) {
+        if (!tenant || !password) return false;
+        if (tenant.passwordHash && tenant.salt) {
+            const computed = await makeStaffPasswordHash(password, tenant.salt);
+            return timingSafeEqualHex(computed.hash, tenant.passwordHash);
+        }
+        if (typeof tenant.password === 'string' && tenant.password.length > 0) {
+            return timingSafeEqualHex(tenant.password, password);
+        }
+        return false;
+    }
+
+    function updateAdminSetupUI() {
+        const isAdmin = currentAuthMode === 'admin';
+        const confirmGroup = document.getElementById('authConfirmPasswordGroup');
+        const confirmInput = document.getElementById('loginConfirmPassword');
+        const banner = document.getElementById('adminSetupBanner');
+        const passLabel = document.getElementById('authLabelPassword');
+        const submitBtn = document.getElementById('authSubmitBtn');
+        const headerSub = document.getElementById('authHeaderSub');
+        const hint = document.getElementById('forgotPasswordHint');
+        const resetLink = document.getElementById('forgotPasswordLink');
+
+        const needsSetup = isAdmin && adminAuthStatus.loaded && !adminAuthStatus.configured;
+        if (confirmGroup) confirmGroup.style.display = needsSetup ? 'block' : 'none';
+        if (confirmInput) {
+            confirmInput.required = needsSetup;
+            if (!needsSetup) confirmInput.value = '';
+        }
+        if (banner) {
+            if (needsSetup) {
+                banner.textContent = 'First-run setup: Set your IT Admin Master Password (min 8 chars, include a letter and a number). Tip: you can also set ADMIN_MASTER_PASSWORD in Settings → Secrets.';
+                banner.style.display = 'block';
+            } else {
+                banner.style.display = 'none';
+                banner.textContent = '';
+            }
+        }
+        if (isAdmin) {
+            if (passLabel) passLabel.textContent = needsSetup ? 'Create Master Password' : 'Password';
+            if (headerSub) headerSub.textContent = needsSetup ? 'One-time setup to claim your IT Master Console' : 'Sign in to SaaS Master Console';
+            if (submitBtn) submitBtn.textContent = needsSetup ? 'Create Master Password & Unlock' : 'Unlock IT Master Console';
+            const canReset = adminAuthStatus.resetEnabled && !adminAuthStatus.envManaged;
+            if (resetLink) {
+                resetLink.setAttribute('aria-disabled', canReset ? 'false' : 'true');
+                resetLink.style.opacity = canReset ? '1' : '0.55';
+                resetLink.style.cursor = canReset ? 'pointer' : 'not-allowed';
+            }
+            if (hint) {
+                hint.textContent = adminAuthStatus.envManaged
+                    ? 'Admin password is managed by ADMIN_MASTER_PASSWORD in server Secrets.'
+                    : (canReset
+                        ? 'IT Admin: verify your configured reset phone number to reset password.'
+                        : 'Set ADMIN_RESET_PHONE in server Secrets to enable phone-based admin reset.');
+            }
+        } else {
+            if (passLabel) passLabel.textContent = 'Password';
+            if (hint) hint.textContent = 'Client / Staff: contact your administrator or support team to reset your password.';
+        }
+    }
+
+    async function refreshAdminAuthStatus() {
+        try {
+            const headers = adminAuthToken ? { Authorization: 'Bearer ' + adminAuthToken } : {};
+            const res = await fetch('/api/admin/status', { headers });
+            if (!res.ok) throw new Error('status check failed');
+            const data = await res.json();
+            adminAuthStatus = {
+                configured: Boolean(data.configured),
+                envManaged: Boolean(data.envManaged),
+                resetEnabled: Boolean(data.resetEnabled),
+                loaded: true
+            };
+        } catch (error) {
+            console.warn('Admin auth status unavailable:', error);
+            adminAuthStatus.loaded = false;
+        }
+        updateAdminSetupUI();
+    }
+
     window.setAuthTab = function(mode) {
         currentAuthMode = mode;
         document.getElementById('loginError').style.display = 'none';
         document.getElementById('loginPassword').value = '';
+        const confirmInput = document.getElementById('loginConfirmPassword');
+        if (confirmInput) confirmInput.value = '';
 
         // Keep Forgot Password visible on both login tabs, but only allow
-        // the IT Admin tab to open the reset form.
+        // the IT Admin tab to open the reset form when server reset is enabled.
         const resetLink = document.getElementById('forgotPasswordLink');
         if (resetLink) {
             const isAdmin = mode === 'admin';
@@ -93,6 +189,8 @@
             document.getElementById('authFieldUserIdGroup').style.display = 'none';
             document.getElementById('loginUserId').value = 'admin';
             document.getElementById('authSubmitBtn').textContent = "Unlock IT Master Console";
+            updateAdminSetupUI();
+            refreshAdminAuthStatus();
         } else {
             document.getElementById('btnAuthClient').classList.add('active');
             document.getElementById('btnAuthAdmin').classList.remove('active');
@@ -101,6 +199,7 @@
             document.getElementById('authFieldUserIdGroup').style.display = 'block';
             document.getElementById('loginUserId').value = 'heritage auto finance';
             document.getElementById('authSubmitBtn').textContent = "Launch Portal";
+            updateAdminSetupUI();
         }
     };
 
@@ -239,42 +338,26 @@
     }
 
     async function ensureDefaultTenantAndMigrateLocalData() {
+        // Default tenant creation with a hardcoded client-side password has been
+        // removed for security. Tenants are loaded strictly from Firestore.
         try {
-            const snapshot = await tenantsCollection.get();
-            const existingIds = new Set();
-            snapshot.forEach(doc => existingIds.add((doc.data().tenantId || doc.id).toLowerCase()));
-
-            const defaultTenant = {
-                tenantId: "heritage auto finance",
-                agencyName: "Heritage Auto Finance (Chirag Prajapati)",
-                headOffice: "Mehsana, Gujarat",
-                contactPhone: "+91 7600211085",
-                role: "client",
-                password: "123",
-                rentAmount: 3500,
-                expiryDate: "2029-12-31",
-                status: "Active"
-            };
-
-            if (!existingIds.has(defaultTenant.tenantId)) {
-                await tenantsCollection.doc(defaultTenant.tenantId).set(defaultTenant);
-            }
-            await loadTenantsFromFirestore();
-        } catch (error) {
-            console.error("Tenant initialization error:", error);
-            await loadTenantsFromFirestore();
-        }
-    }
-
-    function getAdminPassword() {
-        return localStorage.getItem('haf_master_admin_pass') || 'admin123';
+            localStorage.removeItem('haf_master_admin_pass');
+        } catch (_) {}
+        await loadTenantsFromFirestore();
     }
 
     function getCurrentSessionUser() {
+        if (adminSessionUser && adminAuthToken) return adminSessionUser;
         try {
             const data = localStorage.getItem('haf_active_session_user_v2');
             if (!data || data === "undefined") return null;
-            return JSON.parse(data);
+            const parsed = JSON.parse(data);
+            // Never trust a client-stored superadmin role in localStorage.
+            if (!parsed || parsed.role === 'superadmin') {
+                localStorage.removeItem('haf_active_session_user_v2');
+                return null;
+            }
+            return parsed;
         } catch(e) {
             localStorage.removeItem('haf_active_session_user_v2');
             return null;
@@ -284,18 +367,30 @@
     function setCurrentSessionUser(userObj) {
         try {
             if (!userObj) {
+                adminSessionUser = null;
+                adminAuthToken = null;
+                localStorage.removeItem('haf_active_session_user_v2');
+            } else if (userObj.role === 'superadmin') {
+                // Keep superadmin session strictly in memory, never in localStorage.
+                adminSessionUser = {
+                    tenantId: 'admin',
+                    agencyName: userObj.agencyName || 'IT Master Company',
+                    role: 'superadmin'
+                };
                 localStorage.removeItem('haf_active_session_user_v2');
             } else {
-                // Never persist tenant credentials in browser session storage.
+                // Never persist credentials or hashes in browser session storage.
                 const safeUser = { ...userObj };
                 delete safeUser.password;
+                delete safeUser.passwordHash;
+                delete safeUser.salt;
                 localStorage.setItem('haf_active_session_user_v2', JSON.stringify(safeUser));
             }
         } catch(e) {
             console.error("Storage write error:", e);
         }
-    
-    applyPortalPermissions();
+
+        applyPortalPermissions();
     }
 
     // Security: automatically end the CRM session after 90 seconds without user activity.
@@ -333,6 +428,13 @@
 
             // Clear the auth state directly so an unrelated UI/permission
             // exception cannot interrupt logout before the login page appears.
+            if (adminAuthToken) {
+                try {
+                    fetch('/api/admin/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + adminAuthToken } }).catch(() => {});
+                } catch (_) {}
+            }
+            adminAuthToken = null;
+            adminSessionUser = null;
             try { localStorage.removeItem(SESSION_KEY); } catch (error) {}
             try { localStorage.removeItem(LAST_ACTIVITY_KEY); } catch (error) {}
 
@@ -397,9 +499,13 @@
         checkIdleTimeout();
     })();
 
-    // User-initiated, tenant-scoped JSON backup. Credentials and tenant account records are intentionally excluded.
+    // Route backup trigger to the AES-256 Encrypted Backup & Safe Restore Center when loaded.
     window.downloadCRMBackup = function() {
         if (!isFeatureEnabled('backupExport')) { alert('CRM Backup aapke plan mein enabled nahi hai.'); return; }
+        if (window.hafUpgrades && typeof window.hafUpgrades.openBackupRestoreModal === 'function') {
+            window.hafUpgrades.openBackupRestoreModal();
+            return;
+        }
         try {
             const user = getCurrentSessionUser();
             if (!user) { alert('Backup ke liye pehle login karein.'); return; }
@@ -457,8 +563,8 @@
             loginError.textContent = 'Invalid credentials!';
         }
 
-        // Master admin authentication is intentionally local and must never
-        // depend on Firestore availability.
+        // Master admin authentication is verified strictly by the backend server
+        // (supports first-run claim setup when ADMIN_MASTER_PASSWORD is not yet set).
         if (currentAuthMode === 'admin') {
             if (!pass) {
                 if (loginError) {
@@ -468,27 +574,81 @@
                 return;
             }
 
-            try {
-                if (pass === getAdminPassword()) {
-                    if (loginError) loginError.style.display = 'none';
-                    const overlay = document.getElementById('authOverlay');
-                    if (overlay) overlay.style.display = 'none';
-                    setCurrentSessionUser({
-                        tenantId: 'admin',
-                        agencyName: 'IT Master Company',
-                        role: 'superadmin'
-                    });
-                    return;
-                }
-            } catch (error) {
-                console.error('Admin login error:', error);
+            if (!adminAuthStatus.loaded) {
+                await refreshAdminAuthStatus();
             }
 
-            if (loginError) {
-                loginError.textContent = 'Invalid admin password.';
-                loginError.style.display = 'block';
+            const needsSetup = adminAuthStatus.loaded && !adminAuthStatus.configured;
+            if (needsSetup) {
+                const confirmEl = document.getElementById('loginConfirmPassword');
+                const confirmPass = confirmEl ? confirmEl.value.trim() : '';
+                if (!staffPasswordIsStrong(pass)) {
+                    if (loginError) {
+                        loginError.textContent = 'Master password must be at least 8 characters and include both a letter and a number.';
+                        loginError.style.display = 'block';
+                    }
+                    return;
+                }
+                if (pass !== confirmPass) {
+                    if (loginError) {
+                        loginError.textContent = 'Password and confirm password do not match.';
+                        loginError.style.display = 'block';
+                    }
+                    return;
+                }
             }
-            return;
+
+            const oldTextAdmin = btn ? btn.textContent : '';
+            if (btn) {
+                btn.disabled = true;
+                btn.textContent = needsSetup ? 'Saving...' : 'Verifying...';
+            }
+
+            try {
+                const endpoint = needsSetup ? '/api/admin/setup' : '/api/admin/login';
+                const res = await fetch(endpoint, {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ password: pass })
+                });
+                const payload = await res.json().catch(() => ({}));
+                if (!res.ok || !payload.token) {
+                    if (res.status === 409) await refreshAdminAuthStatus();
+                    if (loginError) {
+                        loginError.textContent = payload.error || 'Invalid admin password.';
+                        loginError.style.display = 'block';
+                    }
+                    return;
+                }
+
+                adminAuthToken = payload.token;
+                adminAuthStatus.configured = true;
+                adminAuthStatus.loaded = true;
+                if (loginError) loginError.style.display = 'none';
+                const overlay = document.getElementById('authOverlay');
+                if (overlay) overlay.style.display = 'none';
+                if (passEl) passEl.value = '';
+                const confirmEl = document.getElementById('loginConfirmPassword');
+                if (confirmEl) confirmEl.value = '';
+                setCurrentSessionUser({
+                    tenantId: 'admin',
+                    agencyName: 'IT Master Company',
+                    role: 'superadmin'
+                });
+                return;
+            } catch (error) {
+                console.error('Admin login error:', error);
+                if (loginError) {
+                    loginError.textContent = 'Admin authentication service unreachable. Please retry.';
+                    loginError.style.display = 'block';
+                }
+                return;
+            } finally {
+                if (btn) {
+                    btn.disabled = false;
+                    btn.textContent = oldTextAdmin || 'Unlock IT Master Console';
+                }
+            }
         }
 
         const uidEl = document.getElementById('loginUserId');
@@ -544,7 +704,8 @@
                 const doc = snapshot.docs[0];
                 const matched = { docId: doc.id, ...doc.data() };
 
-                if (matched.password !== pass) {
+                const validTenantPassword = await verifyTenantPassword(pass, matched);
+                if (!validTenantPassword) {
                     throw new Error('INVALID_CREDENTIALS');
                 }
 
@@ -682,6 +843,10 @@
 
     function logoutCurrentUser() {
         if (!confirm("Kya aap logout karna chahte hain?")) return;
+        const token = adminAuthToken;
+        if (token) {
+            fetch('/api/admin/logout', { method: 'POST', headers: { Authorization: 'Bearer ' + token } }).catch(() => {});
+        }
         setCurrentSessionUser(null);
         location.reload();
     }
@@ -716,13 +881,29 @@
         }
 
         if (u.role === 'superadmin') {
-            const currentMaster = getAdminPassword();
-            if (oldP === currentMaster) {
-                localStorage.setItem('haf_master_admin_pass', newP);
+            const errorEl = document.getElementById('cmpError');
+            try {
+                const res = await fetch('/api/admin/change-password', {
+                    method: 'POST',
+                    headers: {
+                        'Content-Type': 'application/json',
+                        ...(adminAuthToken ? { Authorization: 'Bearer ' + adminAuthToken } : {})
+                    },
+                    body: JSON.stringify({ oldPassword: oldP, newPassword: newP })
+                });
+                const payload = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    errorEl.textContent = payload.error || 'Current password incorrect!';
+                    errorEl.style.display = 'block';
+                    return;
+                }
+                if (payload.token) adminAuthToken = payload.token;
                 alert("✓ Admin Master Password successfully update ho gaya!");
                 document.getElementById('changeMyPasswordModal').style.display = 'none';
-            } else {
-                document.getElementById('cmpError').style.display = 'block';
+            } catch (error) {
+                console.error('Admin password change error:', error);
+                errorEl.textContent = 'Password update nahi ho paya. Dobara try karein.';
+                errorEl.style.display = 'block';
             }
         } else {
             try {
@@ -752,6 +933,7 @@
                     await staffRef.set({
                         passwordHash: hashed.hash,
                         salt: hashed.salt,
+                        password: firebase.firestore.FieldValue.delete(),
                         updatedAt: firebase.firestore.FieldValue.serverTimestamp()
                     }, {merge:true});
                     alert("✓ Staff password successfully update ho gaya!");
@@ -763,8 +945,15 @@
                 if (!snapshot.empty) {
                     const doc = snapshot.docs[0];
                     const target = doc.data();
-                    if (target.password === oldP) {
-                        await doc.ref.update({password:newP,updatedAt:firebase.firestore.FieldValue.serverTimestamp()});
+                    const validCurrent = await verifyTenantPassword(oldP, target);
+                    if (validCurrent) {
+                        const hashed = await makeStaffPasswordHash(newP);
+                        await doc.ref.update({
+                            passwordHash: hashed.hash,
+                            salt: hashed.salt,
+                            password: firebase.firestore.FieldValue.delete(),
+                            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+                        });
                         setCurrentSessionUser(u);
                         alert("✓ Aapka password successfully update ho gaya!");
                         document.getElementById('changeMyPasswordModal').style.display = 'none';
@@ -791,7 +980,7 @@
             setAdminOperationalDashboardHidden(true);
             return;
         }
-        const requiredFeature = ({pipeline:'pipeline',disbursedhub:'disbursed',dealers:'dealerLedger',payoutdesk:'payoutDesk',followups:'followups',datahealth:'dataHealth',workflow:'smartWorkflow'})[viewKey];
+        const requiredFeature = ({pipeline:'pipeline',disbursedhub:'disbursed',dealers:'dealerLedger',payoutdesk:'payoutDesk',followups:'followups',datahealth:'dataHealth',workflow:'smartWorkflow',analytics:'pipeline'})[viewKey];
         if (requiredFeature && !isFeatureEnabled(requiredFeature)) {
             alert('Ye feature aapke current subscription plan mein enabled nahi hai. Plan upgrade ya admin se access enable karwayein.');
             return;
@@ -811,7 +1000,8 @@
             viewKey === 'dealers' ? 'tabDealers' :
             viewKey === 'payoutdesk' ? 'tabSecretPayouts' :
             viewKey === 'datahealth' ? 'tabDataHealth' :
-            viewKey === 'workflow' ? 'tabWorkflow' : 'tabFollowups'
+            viewKey === 'workflow' ? 'tabWorkflow' :
+            viewKey === 'analytics' ? 'tabAnalytics' : 'tabFollowups'
         );
         if (targetBtn) targetBtn.classList.add('active');
 
@@ -822,7 +1012,8 @@
             payoutdesk: ['view-payoutdesk', 'block'],
             followups: ['view-followups', 'block'],
             datahealth: ['view-datahealth', 'block'],
-            workflow: ['view-workflow', 'block']
+            workflow: ['view-workflow', 'block'],
+            analytics: ['view-analytics', 'block']
         };
         // Use !important so stale/admin visibility styles cannot expose inactive views.
         Object.entries(viewDisplayByKey).forEach(([key, [id, display]]) => {
@@ -831,7 +1022,7 @@
             const requiredFeature = ({
                 pipeline: 'pipeline', disbursedhub: 'disbursed', dealers: 'dealerLedger',
                 payoutdesk: 'payoutDesk', followups: 'followups', datahealth: 'dataHealth',
-                workflow: 'smartWorkflow'
+                workflow: 'smartWorkflow', analytics: 'pipeline'
             })[key];
             const visible = key === viewKey && isFeatureEnabled(requiredFeature);
             view.style.setProperty('display', visible ? display : 'none', 'important');
@@ -900,6 +1091,9 @@
         rerenderActiveModule(viewKey);
         if (viewKey === 'followups') renderFollowups();
         if (viewKey === 'datahealth') renderDataHealth();
+        if (viewKey === 'analytics' && window.hafUpgrades && typeof window.hafUpgrades.renderAnalyticsDashboard === 'function') {
+            window.hafUpgrades.renderAnalyticsDashboard();
+        }
     };
 
     function lockPayoutDesk() {
@@ -937,7 +1131,7 @@
     async function verifyPayoutPassword(password, record) {
         if (!record || !record.passwordHash || !record.salt) return false;
         const computed = await makePayoutPasswordHash(password, record.salt);
-        return computed.hash === record.passwordHash;
+        return timingSafeEqualHex(computed.hash, record.passwordHash);
     }
     async function readPayoutPasswordRecord(tenantId) {
         const snap = await payoutUserSecurityRef(tenantId).get();
@@ -1221,7 +1415,8 @@
         'tabSecretPayouts',
         'tabFollowups',
         'tabDataHealth',
-        'tabWorkflow'
+        'tabWorkflow',
+        'tabAnalytics'
     ];
     const ADMIN_OPERATIONAL_VIEW_IDS = [
         'view-disbursedhub',
@@ -1229,7 +1424,8 @@
         'view-payoutdesk',
         'view-followups',
         'view-datahealth',
-        'view-workflow'
+        'view-workflow',
+        'view-analytics'
     ];
     const ADMIN_OPERATIONAL_METRIC_IDS = [
         'dashboardOperationalMetrics',
@@ -1277,7 +1473,8 @@
             tabSecretPayouts:'payoutDesk', 'view-payoutdesk':'payoutDesk',
             tabFollowups:'followups', 'view-followups':'followups',
             tabDataHealth:'dataHealth', 'view-datahealth':'dataHealth',
-            tabWorkflow:'smartWorkflow', 'view-workflow':'smartWorkflow'
+            tabWorkflow:'smartWorkflow', 'view-workflow':'smartWorkflow',
+            tabAnalytics:'pipeline', 'view-analytics':'pipeline'
         };
         const viewTabIds = {
             'view-pipeline':'tabPipeline',
@@ -1286,7 +1483,8 @@
             'view-payoutdesk':'tabSecretPayouts',
             'view-followups':'tabFollowups',
             'view-datahealth':'tabDataHealth',
-            'view-workflow':'tabWorkflow'
+            'view-workflow':'tabWorkflow',
+            'view-analytics':'tabAnalytics'
         };
         const viewDisplayValues = {
             'view-pipeline':'grid',
@@ -1295,7 +1493,8 @@
             'view-payoutdesk':'block',
             'view-followups':'block',
             'view-datahealth':'block',
-            'view-workflow':'block'
+            'view-workflow':'block',
+            'view-analytics':'block'
         };
 
         // Hide unavailable modules completely. Do not leave a clickable tab/button
@@ -1599,7 +1798,10 @@
         document.getElementById('t_agencyName').value = t.agencyName || '';
         document.getElementById('t_headOffice').value = t.headOffice || 'Mehsana, Gujarat';
         document.getElementById('t_contactPhone').value = t.contactPhone || '+91 7600211085';
-        document.getElementById('t_password').value = t.password || '';
+        document.getElementById('t_password').value = '';
+        document.getElementById('t_password').required = false;
+        const reqMark = document.getElementById('t_passwordRequiredMark');
+        if (reqMark) reqMark.textContent = '(blank = keep current)';
         document.getElementById('t_monthlyRent').value = t.rentAmount || 0;
         document.getElementById('t_subscriptionPlan').value = t.subscriptionPlan || 'Starter';
         renderCustomFeatureAccess(t.featureAccess || []);
@@ -1616,8 +1818,11 @@
         document.getElementById('t_tenantId').readOnly = false;
         document.getElementById('t_agencyName').value = '';
         document.getElementById('t_headOffice').value = 'Mehsana, Gujarat';
-        document.getElementById('t_contactPhone').value = '+91 7600211085';
+        document.getElementById('t_contactPhone').value = '';
         document.getElementById('t_password').value = '';
+        document.getElementById('t_password').required = true;
+        const reqMark = document.getElementById('t_passwordRequiredMark');
+        if (reqMark) reqMark.textContent = '*';
         document.getElementById('t_monthlyRent').value = '3000';
         document.getElementById('t_subscriptionPlan').value = 'Starter';
         renderCustomFeatureAccess([]);
@@ -1634,6 +1839,11 @@
 
     async function handleSaveTenantClient(e) {
         e.preventDefault();
+        const user = getCurrentSessionUser();
+        if (!user || user.role !== 'superadmin' || !adminAuthToken) {
+            alert('Admin authentication required.');
+            return;
+        }
         const isEditing = document.getElementById('isEditingTenant').value === "true";
         const tid = document.getElementById('t_tenantId').value.trim().toLowerCase();
         const agency = document.getElementById('t_agencyName').value.trim();
@@ -1647,8 +1857,12 @@
         const exp = document.getElementById('t_expiryDate').value;
         const stat = document.getElementById('t_status').value;
 
-        if (!tid || !agency || !pass || !headOffice || !contactPhone) {
-            alert("Sabhi fields bharein (Client ID, Agency Name, Head Office, Contact Phone, Password).");
+        if (!tid || !agency || !headOffice || !contactPhone || (!isEditing && !pass)) {
+            alert("Sabhi required fields bharein (Client ID, Agency Name, Head Office, Contact Phone" + (isEditing ? "" : ", Password") + ").");
+            return;
+        }
+        if (pass && !staffPasswordIsStrong(pass)) {
+            alert("Password kam se kam 8 characters ka ho aur usme letter aur number dono hon.");
             return;
         }
         if (stat === 'Active' && exp && getLicenseDaysRemaining({expiryDate:exp}) < 0) {
@@ -1671,7 +1885,6 @@
                 headOffice: headOffice,
                 contactPhone: contactPhone,
                 role: "client",
-                password: pass,
                 rentAmount: rent,
                 subscriptionPlan: subscriptionPlan,
                 ...(subscriptionPlan === 'Custom' ? { featureAccess } : { featureAccess: firebase.firestore.FieldValue.delete() }),
@@ -1679,6 +1892,13 @@
                 status: stat,
                 updatedAt: firebase.firestore.FieldValue.serverTimestamp()
             };
+
+            if (pass) {
+                const hashed = await makeStaffPasswordHash(pass);
+                tenantData.passwordHash = hashed.hash;
+                tenantData.salt = hashed.salt;
+                tenantData.password = firebase.firestore.FieldValue.delete();
+            }
 
             await docRef.set(tenantData, { merge: true });
             await loadTenantsFromFirestore();
@@ -1799,6 +2019,11 @@
     };
 
     async function deleteTenantAccount(tid) {
+        const user = getCurrentSessionUser();
+        if (!user || user.role !== 'superadmin' || !adminAuthToken) {
+            alert('Admin authentication required.');
+            return;
+        }
         if (!confirm(`Kya aap client "${tid}" ko delete karna chahte hain?`)) return;
 
         try {
@@ -1808,6 +2033,7 @@
             alert("✓ Client account delete ho gaya.");
         } catch (error) {
             console.error("Delete tenant error:", error);
+            alert("❌ Client account delete nahi hua.");
         }
     }
 
@@ -1821,6 +2047,14 @@
         // This is a login-page-only message; no modal or account details are exposed.
         if (currentAuthMode !== 'admin') {
             alert('Password reset ke liye kripya apne CRM Administrator ya Support Team se sampark karein.\n\nPlease contact your CRM administrator or support team to reset your password.');
+            return;
+        }
+        if (adminAuthStatus.loaded && adminAuthStatus.envManaged) {
+            alert('Admin password ADMIN_MASTER_PASSWORD secret se managed hai. Reset karne ke liye Settings → Secrets mein update karein.');
+            return;
+        }
+        if (adminAuthStatus.loaded && !adminAuthStatus.resetEnabled) {
+            alert('Phone-based admin password reset abhi enabled nahi hai. Server Secrets mein ADMIN_RESET_PHONE set karein.');
             return;
         }
 
@@ -1867,12 +2101,23 @@
         resetError.textContent = 'Verification failed. Please check the registered phone number.';
 
         if (role === 'admin') {
-            // Admin reset keeps the existing master verification number.
-            if (phone === '7600211085' || phone === '917600211085') {
-                localStorage.setItem('haf_master_admin_pass', newPass);
+            try {
+                const res = await fetch('/api/admin/reset', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ phone, newPassword: newPass })
+                });
+                const payload = await res.json().catch(() => ({}));
+                if (!res.ok) {
+                    resetError.textContent = payload.error || 'Verification failed. Please check the registered phone number.';
+                    resetError.style.display = 'block';
+                    return;
+                }
                 alert("✓ IT Admin Master Password successfully reset ho gaya!");
                 closeResetPasswordModal();
-            } else {
+            } catch (error) {
+                console.error('Admin reset error:', error);
+                resetError.textContent = 'Password reset service error. Please try again.';
                 resetError.style.display = 'block';
             }
             return;
@@ -2157,7 +2402,9 @@
         setText('lbl-login-amount', isAdmin ? 'All Users Login Amt (₹)' : 'Total Login Amt (₹)');
         setText('lbl-disburse-leads', isAdmin ? 'All Users Disbursed (No)' : 'Disbursed (Closed)');
         setText('lbl-month-business', isAdmin ? 'All Users Disbursed Approved Amt (₹)' : 'Disbursed Approved Amt (₹)');
+        const rejectedCount = scopedLeads.filter(l => String(l.status || '').trim().toLowerCase() === 'rejected').length;
         setText('m-live-leads', liveCount); setText('badge-live-count', liveCount); setText('m-total-leads', scopedLeads.length);
+        setText('badge-rejected-count', rejectedCount);
         setText('m-login-leads', loginCount); setText('m-login-amount', formatINR(loginAmount));
         setText('m-disburse-leads', disburseCount); setText('badge-disbursed-count', disburseCount);
         setText('m-month-business', formatINR(approvedAmountTotal));
@@ -2375,6 +2622,9 @@
             const forwardButtonHtml = canForwardLead
                 ? `<button class="btn-quick" style="background:rgba(34,197,94,.12);color:#22c55e;border:1px solid rgba(34,197,94,.3);" onclick="forwardLeadToNextMonth('${escapeJsString(l.docId)}')" title="Move active pipeline to next month">➡️ Forward</button>`
                 : '';
+            const reopenButtonHtml = (l.status === 'Rejected' && hasStaffLeadPermission('Leads · Create/Edit'))
+                ? `<button class="btn-quick btn-reopen" onclick="reopenRejectedLead('${escapeJsString(l.docId)}')" title="Reopen rejected lead back to Active Pipeline">↩ Reopen</button>`
+                : '';
 
             row.innerHTML = `
                 <td>
@@ -2386,8 +2636,10 @@
                       <div>Last edited: ${escapeHtml(formatActivityTime(l.updatedAt) || '—')} ${l.updatedByUserName ? '· '+escapeHtml(l.updatedByUserName) : ''}</div>
                     </div>
                     <div class="quick-actions">
-                        <a class="btn-quick btn-call" href="tel:${cleanMobile}">📞</a>
-                        <a class="btn-quick btn-wa" href="https://wa.me/91${cleanMobile}" target="_blank">💬 WA</a>
+                        ${cleanMobile ? `<a class="btn-quick btn-call" href="tel:${cleanMobile}">📞</a>` : ''}
+                        ${(cleanMobile.length === 10 || (cleanMobile.length === 12 && cleanMobile.startsWith('91')))
+                            ? `<a class="btn-quick btn-wa" href="https://wa.me/${cleanMobile.length === 10 ? '91' + cleanMobile : cleanMobile}" target="_blank" rel="noopener noreferrer">💬 WA</a>`
+                            : ''}
                     </div>
                 </td>
                 <td>${escapeHtml(l.vehModel || '-')}<br><span style="color:var(--text-muted); font-size:0.72rem;">${escapeHtml(l.vehType || 'Used')}${l.vehRegNo ? ' • ' + escapeHtml(l.vehRegNo) : ''}</span></td>
@@ -2408,12 +2660,31 @@
                         </div>
                         ${doButtonHtml}
                         ${forwardButtonHtml}
+                        ${reopenButtonHtml}
                     </div>
                 </td>
             `;
             tbody.appendChild(row);
         });
     }
+
+    window.reopenRejectedLead = async function(docId) {
+        const l = getLeadScopedList().find(item => item.docId === docId);
+        if (!l) { alert('Ye lead aapke access mein nahi hai.'); return; }
+        if (!hasStaffLeadPermission('Leads · Create/Edit')) { alert('Aapko lead reopen karne ki permission nahi hai.'); return; }
+        if (!confirm((l.name || 'Is customer') + ' ko Rejected se Active Pipeline (Contacted) mein reopen karein?')) return;
+        try {
+            await leadsCollection.doc(docId).update({
+                status: 'Contacted',
+                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+            });
+            await logLeadActivity(docId, 'status_reopened', { from: 'Rejected', to: 'Contacted' });
+            switchView('pipeline');
+        } catch (error) {
+            console.error('Reopen rejected lead failed:', error);
+            alert('Lead reopen nahi ho payi. Dobara try karein.');
+        }
+    };
 
     window.forwardLeadToNextMonth = async function(docId) {
         const lead = getLeadScopedList().find(item => item.docId === docId);
@@ -2529,20 +2800,34 @@
             `;
             tbody.appendChild(row);
         });
+        if (window.hafUpgrades && typeof window.hafUpgrades.onDataUpdated === 'function') {
+            window.hafUpgrades.onDataUpdated();
+        }
     }
 
     window.revertToLive = async function(docId) {
         const l = leads.find(item => item.docId === docId);
         if (!l) return;
 
-        const newStatus = prompt(`Naya status type karein (Sanctioned / Login Done / Documents Pending):`, "Sanctioned");
-        if (!newStatus || newStatus.trim() === "") return;
+        const allowedStatuses = ['New', 'Contacted', 'Documents Pending', 'Login Done', 'Sanctioned'];
+        const rawStatus = prompt(`Naya status type karein (${allowedStatuses.join(' / ')}):`, "Sanctioned");
+        if (!rawStatus || rawStatus.trim() === "") return;
+        const normalized = allowedStatuses.find(s => s.toLowerCase() === rawStatus.trim().toLowerCase());
+        if (!normalized) {
+            alert('Invalid status! Sirf inme se select karein: ' + allowedStatuses.join(', '));
+            return;
+        }
 
-        await leadsCollection.doc(docId).update({
-            status: newStatus.trim(),
-            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-        });
-        switchView('pipeline');
+        try {
+            await leadsCollection.doc(docId).update({
+                status: normalized,
+                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+            });
+            switchView('pipeline');
+        } catch (error) {
+            console.error('Revert lead failed:', error);
+            alert('Lead status update nahi hua. Dobara try karein.');
+        }
     };
 
     window.openRtoHoldModal = function(docId) {
@@ -2702,6 +2987,9 @@
 
         document.getElementById('tab-dealer-payout-total').textContent = formatINR(totalPayable);
         document.getElementById('badge-dealers-count').textContent = dealerSet.size;
+        if (window.hafUpgrades && typeof window.hafUpgrades.onDataUpdated === 'function') {
+            window.hafUpgrades.onDataUpdated();
+        }
     }
 
     window.openEditDealerCutModal = function(docId) {
@@ -2719,22 +3007,27 @@
     window.handleSaveDealerCutFromLedger = async function(e) {
         e.preventDefault();
         const docId = document.getElementById('dc_leadDocId').value;
-        const newCut = Number(document.getElementById('dc_dealerCut').value) || 0;
+        const newCut = Math.max(0, Number(document.getElementById('dc_dealerCut').value) || 0);
         const l = leads.find(item => item.docId === docId);
+        if (!l) { alert('Lead record nahi mila.'); return; }
 
         const approvedAmt = Number(String(l.approvedAmount || l.loanAmount || 0).replace(/[^0-9.]/g, '')) || 0;
         const rate = Number(l.commRate || 1.5);
         const gross = Math.round((approvedAmt * rate) / 100);
         const net = Math.max(0, gross - newCut);
 
-        await leadsCollection.doc(docId).update({
-            dealerCut: newCut,
-            netComm: net,
-            updatedAt: firebase.firestore.FieldValue.serverTimestamp()
-        });
-
-        document.getElementById('editDealerCutModal').style.display = 'none';
-        alert("✓ Dealer Cut update ho gaya!");
+        try {
+            await leadsCollection.doc(docId).update({
+                dealerCut: newCut,
+                netComm: net,
+                updatedAt: firebase.firestore.FieldValue.serverTimestamp()
+            });
+            document.getElementById('editDealerCutModal').style.display = 'none';
+            alert("✓ Dealer Cut update ho gaya!");
+        } catch (error) {
+            console.error('Dealer cut update failed:', error);
+            alert('❌ Dealer Cut save nahi hua. Dobara try karein.');
+        }
     };
 
     function renderPayoutDeskTable() {
@@ -2802,6 +3095,9 @@
         document.getElementById('sec-dealer-cuts').textContent = formatINR(totalCuts);
         document.getElementById('sec-net-comm').textContent = formatINR(totalNet);
         document.getElementById('sec-received-payout').textContent = formatINR(totalReceived);
+        if (window.hafUpgrades && typeof window.hafUpgrades.onDataUpdated === 'function') {
+            window.hafUpgrades.onDataUpdated();
+        }
     }
 
     window.openPayoutModal = function(docId) {
@@ -2913,6 +3209,9 @@
             values.forEach((value,index)=>{const td=document.createElement('td');td.textContent=String(value);if(index===0){td.style.fontWeight='800';td.style.color=label==='Overdue'?'#f87171':label==='Today'?'#fbbf24':'var(--primary)';}tr.appendChild(td);});
             const td=document.createElement('td');const btn=document.createElement('button');btn.className='btn-quick btn-edit';btn.textContent='✏️ Update';btn.onclick=()=>openFollowupEditModal(l.docId);td.appendChild(btn);tr.appendChild(td);body.appendChild(tr);
         });
+        if (window.hafUpgrades && typeof window.hafUpgrades.onDataUpdated === 'function') {
+            window.hafUpgrades.onDataUpdated();
+        }
     }
 
     let followupFilter = 'urgent';
@@ -3033,7 +3332,7 @@
     } catch (_) {}
 
     function getFollowupWhatsAppUrl(lead) {
-        const digits = String(lead && lead.mobile || '').replace(/\\D/g, '');
+        const digits = String(lead && lead.mobile || '').replace(/\D/g, '');
         const phone = digits.length === 10 ? '91' + digits : (digits.length === 12 && digits.startsWith('91') ? digits : '');
         if (!phone) return '';
         const customerName = String(lead.name || 'Customer').trim();
@@ -3042,9 +3341,9 @@
         const message = [
             'Namaste ' + customerName + ' ji,',
             'Heritage Auto Finance ki taraf se aapke vehicle loan ke follow-up ke liye message hai.',
-            'Follow-up date: ' + followDate + (vehicle ? '\\nVehicle: ' + vehicle : ''),
+            'Follow-up date: ' + followDate + (vehicle ? '\nVehicle: ' + vehicle : ''),
             'Kripya apni suvidha ke anusaar humein reply karein. Dhanyavaad.'
-        ].join('\\n');
+        ].join('\n');
         return 'https://wa.me/' + phone + '?text=' + encodeURIComponent(message);
     }
 
@@ -3566,9 +3865,11 @@
             return;
         }
 
+        printWindow.opener = null;
         const printTitles = {
             printableRentBillArea: 'Heritage FinTech Core - Rent Invoice',
             printableDOArea: 'Heritage Auto Finance - Delivery Order',
+            printableDealerArea: 'Heritage Auto Finance - Dealer Statement',
             printableAdminTenantReport: 'Heritage FinTech Core - Agency Report'
         };
         const printTitle = printTitles[sectionId] || 'Heritage FinTech Core - Document';
@@ -3576,15 +3877,31 @@
         const clone = section.cloneNode(true);
         clone.removeAttribute('id');
 
-        printWindow.document.open();
-        printWindow.document.write(
-            '<!doctype html><html lang="en"><head>' +
-            '<meta charset="UTF-8">' +
-            '<meta name="viewport" content="width=device-width, initial-scale=1.0">' +
-            '<base href="' + window.location.href.replace(/"/g, '&quot;') + '">' +
-            '<title>' + printTitle.replace(/</g, '&lt;') + '</title>' +
-            '<link id="printStylesheet" rel="stylesheet" href="' + stylesheetUrl.replace(/"/g, '&quot;') + '">' +
-            '<style>' +
+        // Build print document safely using DOM APIs instead of document.write().
+        const pDoc = printWindow.document;
+        const head = pDoc.head || pDoc.createElement('head');
+        const body = pDoc.body || pDoc.createElement('body');
+        head.textContent = '';
+        body.textContent = '';
+        if (!head.parentNode) pDoc.documentElement.appendChild(head);
+        if (!body.parentNode) pDoc.documentElement.appendChild(body);
+        pDoc.documentElement.lang = 'en';
+
+        const metaCharset = pDoc.createElement('meta');
+        metaCharset.setAttribute('charset', 'UTF-8');
+        const metaViewport = pDoc.createElement('meta');
+        metaViewport.name = 'viewport';
+        metaViewport.content = 'width=device-width, initial-scale=1.0';
+        const baseEl = pDoc.createElement('base');
+        baseEl.href = window.location.href;
+        const titleEl = pDoc.createElement('title');
+        titleEl.textContent = printTitle;
+        const cssLinkEl = pDoc.createElement('link');
+        cssLinkEl.id = 'printStylesheet';
+        cssLinkEl.rel = 'stylesheet';
+        cssLinkEl.href = stylesheetUrl;
+        const styleEl = pDoc.createElement('style');
+        styleEl.textContent =
             'html,body{margin:0!important;padding:0!important;background:#fff!important;color:#111!important;font-family:Arial,sans-serif!important;}' +
             '#printRoot{display:block!important;width:100%!important;margin:0 auto!important;padding:0!important;background:#fff!important;}' +
             '#printRoot .printable-section{display:block!important;position:relative!important;inset:auto!important;width:100%!important;max-width:none!important;height:auto!important;min-height:0!important;max-height:none!important;margin:0 auto!important;padding:5mm!important;box-sizing:border-box!important;overflow:visible!important;background:#fff!important;color:#111!important;border:1px solid #c9a227!important;border-radius:0!important;box-shadow:none!important;}' +
@@ -3592,7 +3909,6 @@
             '#printRoot .do-grid{grid-template-columns:repeat(2,minmax(0,1fr))!important;}' +
             '#printRoot table{width:100%!important;border-collapse:collapse!important;}' +
             '#printRoot tr,#printRoot .do-grid-item,#printRoot .do-signatures{break-inside:avoid!important;page-break-inside:avoid!important;}' +
-            '/* Match the document preview theme in the generated print view. */' +
             '#printRoot .do-paper{background:linear-gradient(180deg,#fff 0%,#fbfcfe 100%)!important;color:#243447!important;border:1px solid #c9a227!important;border-top:7px solid #102a43!important;border-radius:10px!important;box-shadow:inset 0 0 0 1px rgba(212,175,55,.28)!important;padding:9mm!important;-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important;}' +
             '#printRoot .do-paper h2{color:#102a43!important;font-size:17pt!important;letter-spacing:.35px!important;padding:9px 10px 7px!important;margin:0 0 3px!important;border-bottom:3px solid #d4af37!important;}' +
             '#printRoot .do-paper h4{color:#9a7615!important;font-size:8.5pt!important;margin:0 0 12px!important;letter-spacing:1.25px!important;text-transform:uppercase!important;}' +
@@ -3606,39 +3922,22 @@
             '#printRoot .do-paper .do-table tr:last-child td{background:#eaf8f2!important;color:#075e45!important;font-weight:800!important;border-top:2px solid #10b981!important;}' +
             '#printRoot .do-paper p{color:#536273!important;line-height:1.45!important;}' +
             '#printRoot .do-paper .do-signatures{border-top:1px solid #d9dee6!important;padding-top:18px!important;}' +
-            '#printRoot .rent-bill-paper{border:1px solid #c9a227!important;border-top:7px solid #102a43!important;background:#fbfcfe!important;}' +
-            '#printRoot .rent-bill-paper h2{color:#102a43!important;border-bottom:3px solid #d4af37!important;}' +
-            '#printRoot .rent-bill-paper h4{color:#9a7615!important;}' +
-            '#printRoot .rent-bill-paper .do-grid{background:#f7f9fc!important;border-color:#d8dee8!important;}' +
-            '#printRoot .rent-bill-paper .do-grid-item strong{color:#102a43!important;}' +
-            '#printRoot .rent-bill-paper .do-table th{background:#102a43!important;border-color:#102a43!important;color:#fff!important;}' +
-            '#printRoot .rent-bill-paper .do-table tr:last-child td{background:#eaf8f2!important;color:#075e45!important;border-top:2px solid #10b981!important;}' +
             '#printRoot .rent-bill-paper #billTotalPayable{font-size:18pt!important;font-weight:900!important;color:#075e45!important;}' +
-            '/* Unified DO + rent invoice print theme */' +
-            '#printRoot .delivery-order-paper,#printRoot .rent-bill-paper{background:#fff!important;color:#172033!important;border:1px solid #d6bd69!important;border-top:7px solid #102a43!important;border-radius:8px!important;box-shadow:inset 0 0 0 1px rgba(212,175,55,.2)!important;-webkit-print-color-adjust:exact!important;print-color-adjust:exact!important;}' +
-            '#printRoot .delivery-order-paper h2,#printRoot .rent-bill-paper h2{color:#102a43!important;border-bottom:3px solid #d4af37!important;font-size:20pt!important;font-weight:900!important;letter-spacing:.5px!important;padding:0 0 9px!important;}' +
-            '#printRoot .delivery-order-paper h4,#printRoot .rent-bill-paper h4{color:#244e6b!important;background:#edf4fa!important;border-radius:5px!important;letter-spacing:.7px!important;}' +
-            '#printRoot .delivery-order-paper .do-grid,#printRoot .rent-bill-paper .do-grid{display:grid!important;grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:7px!important;padding:9px!important;background:#f5f8fc!important;border:1px solid #dbe3ed!important;border-radius:8px!important;}' +
-            '#printRoot .delivery-order-paper .do-grid-item,#printRoot .rent-bill-paper .do-grid-item{padding:7px!important;background:#fff!important;border:1px solid #e4eaf2!important;border-radius:5px!important;color:#172033!important;}' +
-            '#printRoot .delivery-order-paper .do-grid-item strong,#printRoot .rent-bill-paper .do-grid-item strong{color:#64748b!important;}' +
-            '#printRoot .delivery-order-paper .do-table,#printRoot .rent-bill-paper .do-table{width:100%!important;border-collapse:collapse!important;border:1px solid #d6e0eb!important;}' +
-            '#printRoot .delivery-order-paper .do-table th,#printRoot .rent-bill-paper .do-table th{background:#102a43!important;color:#fff!important;border:1px solid #102a43!important;padding:9px!important;}' +
-            '#printRoot .delivery-order-paper .do-table td,#printRoot .rent-bill-paper .do-table td{background:#fff!important;color:#243447!important;border:1px solid #e1e7ef!important;padding:8px!important;}' +
-            '#printRoot .delivery-order-paper .do-table tr:last-child td,#printRoot .rent-bill-paper .do-table tr:last-child td{background:#eaf8f2!important;color:#075e45!important;border-top:2px solid #10b981!important;font-weight:800!important;}' +
-            '#printRoot .delivery-order-paper .invoice-amount-words,#printRoot .rent-bill-paper .invoice-amount-words{background:#f8fafc!important;border-left:4px solid #d4af37!important;padding:9px!important;}' +
-            '#printRoot .delivery-order-paper #do_net_dealer_payable,#printRoot .rent-bill-paper #billTotalPayable{color:#075e45!important;font-size:17pt!important;font-weight:900!important;}' +
+            '#printRoot .delivery-order-paper #do_net_dealer_payable{color:#075e45!important;font-size:17pt!important;font-weight:900!important;}' +
             '@page{size:A4 portrait;margin:10mm;}' +
             '@media print{html,body{width:auto!important;height:auto!important;min-height:0!important;overflow:visible!important;}#printRoot{width:100%!important;height:auto!important;overflow:visible!important;}#printRoot .printable-section,#printRoot .do-paper{height:auto!important;min-height:0!important;max-height:none!important;overflow:visible!important;}}' +
             '#printRoot.print-a4-document{display:block!important;width:190mm!important;max-width:190mm!important;height:auto!important;min-height:0!important;max-height:none!important;margin:0 auto!important;padding:0!important;overflow:visible!important;}' +
             '#printRoot.print-a4-document .printable-section,#printRoot.print-a4-document .do-paper{display:block!important;width:190mm!important;max-width:190mm!important;height:auto!important;min-height:0!important;max-height:none!important;margin:0!important;padding:9mm!important;box-sizing:border-box!important;overflow:visible!important;}' +
-            '#printRoot.print-a4-document .do-paper .do-signatures{margin-top:30px!important;padding-top:18px!important;}' +
-            '</style></head><body><main id="printRoot"></main></body></html>'
-        );
-        printWindow.document.close();
+            '#printRoot.print-a4-document .do-paper .do-signatures{margin-top:30px!important;padding-top:18px!important;}';
+        head.append(metaCharset, metaViewport, baseEl, titleEl, cssLinkEl, styleEl);
 
-        const root = printWindow.document.getElementById('printRoot');
-        if (sectionId === 'printableDOArea' || sectionId === 'printableRentBillArea') root.classList.add('print-a4-document');
-        root.appendChild(clone);
+        const root = pDoc.createElement('main');
+        root.id = 'printRoot';
+        if (sectionId === 'printableDOArea' || sectionId === 'printableRentBillArea' || sectionId === 'printableDealerArea') {
+            root.classList.add('print-a4-document');
+        }
+        root.appendChild(pDoc.importNode(clone, true));
+        body.appendChild(root);
 
         let printed = false;
         const doPrint = () => {
@@ -3775,6 +4074,11 @@
     }
 
     window.exportAllClientsToCSV = function() {
+        const user = getCurrentSessionUser();
+        if (!user || user.role !== 'superadmin' || !adminAuthToken) {
+            alert("Sirf IT Master Admin hi sabhi agencies ka master report export kar sakta hai.");
+            return;
+        }
         if (!leads || leads.length === 0) {
             alert("Export ke liye koi leads nahi hain!");
             return;
@@ -3783,46 +4087,26 @@
         const tenants = getStoredTenants();
         const agencyMap = {};
         tenants.forEach(t => {
-            agencyMap[t.tenantId.toLowerCase()] = t.agencyName;
+            if (t.tenantId) agencyMap[t.tenantId.toLowerCase()] = t.agencyName;
         });
 
         const headers = ["Agency Name", "Customer Name", "Mobile Number", "City", "Vehicle Registration", "Vehicle Model", "Vehicle Type", "Dealer/Partner", "Lead Date", "Requested Loan", "Approved Loan", "Disbursed Loan", "Dealer Cut", "Disbursed Date", "Bank/NBFC", "Lead Status", "DO No", "Application No", "Remarks"];
-        
+
         const rows = leads.map(l => {
             const tId = (l.tenantId || l.createdBy || 'heritage auto finance').toLowerCase();
             const agencyName = agencyMap[tId] || l.tenantId || 'Heritage Auto Finance';
-
             return [
-                `"${agencyName.replace(/"/g, '""')}"`,
-                `"${(l.name || '').replace(/"/g, '""')}"`,
-                `"${(l.mobile || '').replace(/"/g, '""')}"`,
-                `"${(l.city || '').replace(/"/g, '""')}"`,
-                `"${(l.vehRegNo || '').replace(/"/g, '""')}"`,
-                `"${(l.vehModel || '').replace(/"/g, '""')}"`,
-                `"${(l.vehType || '').replace(/"/g, '""')}"`,
-                `"${(l.dealerName || 'Direct Customer').replace(/"/g, '""')}"`,
-                `"${(l.leadDate || todayStr)}"`,
-                l.loanAmount || 0,
-                l.approvedAmount || l.loanAmount || 0,
-                l.disbursedAmount || l.loanAmount || 0,
-                l.dealerCut || 0,
-                `"${(l.disbursedDate || '').replace(/"/g, '""')}"`,
-                `"${(l.bankNbfc || '').replace(/"/g, '""')}"`,
-                `"${(l.status || '').replace(/"/g, '""')}"`,
-                `"${(l.doNo || '').replace(/"/g, '""')}"`,
-                `"${(l.applicationNo || '').replace(/"/g, '""')}"`,
-                `"${(l.lastConv || '').replace(/"/g, '""')}"`
+                agencyName, l.name || '', l.mobile || '', l.city || '', l.vehRegNo || '',
+                l.vehModel || '', l.vehType || '', l.dealerName || 'Direct Customer',
+                l.leadDate || todayStr, Number(l.loanAmount) || 0,
+                Number(l.approvedAmount || l.loanAmount) || 0,
+                Number(l.disbursedAmount || l.loanAmount) || 0,
+                Number(l.dealerCut) || 0, l.disbursedDate || '', l.bankNbfc || '',
+                l.status || '', l.doNo || '', l.applicationNo || '', l.lastConv || ''
             ];
         });
 
-        const csvContent = "data:text/csv;charset=utf-8,\uFEFF" + [headers.join(","), ...rows.map(e => e.join(","))].join("\n");
-        const encodedUri = encodeURI(csvContent);
-        const link = document.createElement("a");
-        link.setAttribute("href", encodedUri);
-        link.setAttribute("download", `All_Agencies_Master_Report_${todayStr}.csv`);
-        document.body.appendChild(link);
-        link.click();
-        document.body.removeChild(link);
+        downloadManagementCsv(`All_Agencies_Master_Report_${todayStr}.csv`, [headers, ...rows]);
     };
 
     // The header Export Excel button must export only the signed-in user's allowed lead scope.
@@ -3880,6 +4164,9 @@
         const reportModal=document.getElementById('managementHubModal');
         if(reportPanel && reportModal && reportModal.style.display==='flex' && reportPanel.style.display!=='none'){
             window.generateManagementReport();
+        }
+        if (window.hafUpgrades && typeof window.hafUpgrades.onDataUpdated === 'function') {
+            window.hafUpgrades.onDataUpdated();
         }
     });
 
@@ -3989,10 +4276,10 @@
             );
             if (duplicate) {
                 const proceed = confirm(
-                    '⚠️ Is mobile number ki ek existing active file mil gayi hai.\\n\\n' +
-                    'Customer: ' + (duplicate.name || 'Unknown') + '\\n' +
-                    'Status: ' + (duplicate.status || 'New') + '\\n' +
-                    'Vehicle: ' + (duplicate.vehModel || '-') + '\\n\\n' +
+                    '⚠️ Is mobile number ki ek existing active file mil gayi hai.\n\n' +
+                    'Customer: ' + (duplicate.name || 'Unknown') + '\n' +
+                    'Status: ' + (duplicate.status || 'New') + '\n' +
+                    'Vehicle: ' + (duplicate.vehModel || '-') + '\n\n' +
                     'Kya aap phir bhi nayi lead create karna chahte hain?'
                 );
                 if (!proceed) return;
@@ -4005,10 +4292,10 @@
                 );
                 if (duplicateReg) {
                     const proceedReg = confirm(
-                        '⚠️ Is vehicle registration number ki existing active file mil gayi hai.\\n\\n' +
-                        'Customer: ' + (duplicateReg.name || 'Unknown') + '\\n' +
-                        'Status: ' + (duplicateReg.status || 'New') + '\\n' +
-                        'Mobile: ' + (duplicateReg.mobile || '-') + '\\n\\n' +
+                        '⚠️ Is vehicle registration number ki existing active file mil gayi hai.\n\n' +
+                        'Customer: ' + (duplicateReg.name || 'Unknown') + '\n' +
+                        'Status: ' + (duplicateReg.status || 'New') + '\n' +
+                        'Mobile: ' + (duplicateReg.mobile || '-') + '\n\n' +
                         'Kya aap phir bhi nayi lead create karna chahte hain?'
                     );
                     if (!proceedReg) return;
@@ -4490,7 +4777,7 @@
                 const blob=await zip.generateAsync({type:'blob',compression:'DEFLATE'});
                 shareFiles=[new File([blob],safeName((lead.name||'Customer')+'_Documents.zip'),{type:'application/zip'})];
             }
-            window.__heritagePendingDocumentShare={leadId,files:shareFiles,title:'Customer Documents - '+(lead.name||'Customer'),message:'Customer: '+(lead.name||'')+' ('+(lead.mobile||'')+')\\nSelected document files attached.'};
+            window.__heritagePendingDocumentShare={leadId,files:shareFiles,title:'Customer Documents - '+(lead.name||'Customer'),message:'Customer: '+(lead.name||'')+' ('+(lead.mobile||'')+')\nSelected document files attached.'};
             alert('Documents share ke liye ready hain. Ab Share Documents button par dobara click karein; doosre click se direct share dialog khulega.');
         }catch(error){
             console.error('Document share preparation failed:',error);
@@ -4623,12 +4910,7 @@
         const remarks = new Map(Array.from(document.querySelectorAll('#docTrackerRows .doc-check-remarks')).map(el => [el.dataset.docName, el.value]));
         const rows = [['Customer','Mobile','Document','Status','Remarks']];
         documentChecklistTemplates.forEach(name => rows.push([lead.name || '', lead.mobile || '', name, statuses.get(name) || 'Pending', remarks.get(name) || '']));
-        const csv = rows.map(row => row.map(value => '"' + String(value ?? '').replace(/"/g, '""') + '"').join(',')).join('\r\n');
-        const blob = new Blob(['\uFEFF' + csv], {type:'text/csv;charset=utf-8;'});
-        const url = URL.createObjectURL(blob);
-        const link = document.createElement('a');
-        link.href = url; link.download = 'document-checklist-' + String(lead.name || 'customer').replace(/[^a-z0-9_-]/gi,'_') + '.csv';
-        document.body.appendChild(link); link.click(); link.remove(); URL.revokeObjectURL(url);
+        downloadManagementCsv('document-checklist-' + String(lead.name || 'customer').replace(/[^a-z0-9_-]/gi,'_') + '.csv', rows);
     };
 
 
@@ -4673,7 +4955,7 @@
         const bits=await crypto.subtle.deriveBits({name:'PBKDF2',salt,iterations:staffPasswordIterations,hash:'SHA-256'},key,256);
         return {hash:bytesToHex(bits),salt:bytesToHex(salt)};
     }
-    async function verifyStaffPassword(password,account){if(!account||!account.passwordHash||!account.salt)return false;const computed=await makeStaffPasswordHash(password,account.salt);return computed.hash===account.passwordHash;}
+    async function verifyStaffPassword(password,account){if(!account||!account.passwordHash||!account.salt)return false;const computed=await makeStaffPasswordHash(password,account.salt);return timingSafeEqualHex(computed.hash,account.passwordHash);}
     function getManagementTenantRecord(){
         const id=managementTenantId().toLowerCase();
         if(managementTenantRecordCache && String(managementTenantRecordCache.tenantId||'').toLowerCase()===id)return managementTenantRecordCache;
@@ -4944,7 +5226,7 @@
                     const mainRole=document.getElementById('mhStaffRole');if(mainRole)mainRole.value=roleSelect.value;
                     renderManagementStaffFeatureAccess();
                     const mainList=document.getElementById('mhStaffFeatureAccessList'),editList=document.getElementById('mhStaffEditFeatureAccessList');
-                    if(mainList&&editList)editList.innerHTML=mainList.innerHTML;
+                    if(mainList&&editList)syncStaffFeatureCheckboxes(mainList,editList);
                     const mainSummary=document.getElementById('mhStaffPlanSummary'),editSummary=document.getElementById('mhStaffEditPlanSummary');
                     if(mainSummary&&editSummary)editSummary.textContent=mainSummary.textContent;
                     const mainNote=document.getElementById('mhStaffAccessNote'),editNote=document.getElementById('mhStaffEditAccessNote');
@@ -4965,7 +5247,7 @@
         const pass=document.getElementById('mhStaffEditPassword');if(pass)pass.placeholder='New password (leave blank to keep current)';
         renderManagementStaffFeatureAccess(x.featureAccess);
         const mainList=document.getElementById('mhStaffFeatureAccessList'),editList=document.getElementById('mhStaffEditFeatureAccessList');
-        if(mainList&&editList)editList.innerHTML=mainList.innerHTML;
+        if(mainList&&editList)syncStaffFeatureCheckboxes(mainList,editList);
         const mainSummary=document.getElementById('mhStaffPlanSummary'),editSummary=document.getElementById('mhStaffEditPlanSummary');
         if(mainSummary&&editSummary)editSummary.textContent=mainSummary.textContent;
         const mainNote=document.getElementById('mhStaffAccessNote'),editNote=document.getElementById('mhStaffEditAccessNote');
@@ -4973,6 +5255,18 @@
         modal.style.display='flex';
         setTimeout(()=>document.getElementById('mhStaffEditLoginId')?.focus(),0);
     };
+    function syncStaffFeatureCheckboxes(sourceList,targetList){
+        if(!sourceList||!targetList)return;
+        const stateByKey=new Map();
+        sourceList.querySelectorAll('input[type="checkbox"]').forEach(cb=>{
+            stateByKey.set(cb.value,{checked:cb.checked,disabled:cb.disabled});
+        });
+        targetList.innerHTML=sourceList.innerHTML;
+        targetList.querySelectorAll('input[type="checkbox"]').forEach(cb=>{
+            const state=stateByKey.get(cb.value);
+            if(state){cb.checked=state.checked;cb.disabled=state.disabled;}
+        });
+    }
     function syncStaffEditFormToMain(){
         const pairs=[
             ['mhStaffEditName','mhStaffName'],['mhStaffEditPhone','mhStaffPhone'],['mhStaffEditEmail','mhStaffEmail'],
@@ -4981,12 +5275,12 @@
         ];
         pairs.forEach(([from,to])=>{const a=document.getElementById(from),b=document.getElementById(to);if(a&&b)b.value=a.value;});
         const mainList=document.getElementById('mhStaffFeatureAccessList'),editList=document.getElementById('mhStaffEditFeatureAccessList');
-        if(mainList&&editList)mainList.innerHTML=editList.innerHTML;
+        if(mainList&&editList)syncStaffFeatureCheckboxes(editList,mainList);
     };
     window.deleteManagementStaff=async function(id){
         const x=managementStaff.find(y=>y.id===id);if(!x)return;
         const ref=managementTenantRef();if(!ref)return;
-        const confirmed=confirm('Staff "'+(x.name||'Staff')+'" ko permanently delete karna hai?\\n\\nDelete ke baad staff ka CRM profile aur login account dono remove ho jayenge, aur wo login nahi kar payega.');
+        const confirmed=confirm('Staff "'+(x.name||'Staff')+'" ko permanently delete karna hai?\n\nDelete ke baad staff ka CRM profile aur login account dono remove ho jayenge, aur wo login nahi kar payega.');
         if(!confirmed)return;
         try{
             // Remove every login account linked to this staff first. This guarantees
@@ -5103,7 +5397,7 @@
     };
     window.deleteManagementBranch=async function(id){
         const x=managementBranches.find(y=>y.id===id);const ref=managementTenantRef();if(!x||!ref)return;
-        const confirmed=confirm('Branch "'+(x.name||'Branch')+'" ko permanently delete karna hai?\\n\\nBranch record delete hoga. Is branch se jude customer/lead records automatically delete nahi honge.');
+        const confirmed=confirm('Branch "'+(x.name||'Branch')+'" ko permanently delete karna hai?\n\nBranch record delete hoga. Is branch se jude customer/lead records automatically delete nahi honge.');
         if(!confirmed)return;
         try{
             await ref.collection('branches').doc(id).delete();
@@ -5332,6 +5626,24 @@
             checkCurrentTenantExpiry();
         }
     }, 60000);
+
+    // Expose a minimal clean bridge for the modular crm-upgrades.js layer.
+    window.hafCore = {
+        getLeadScopedList,
+        getCurrentSessionUser,
+        getStoredTenants,
+        getStoredDealers,
+        getInspectingTenantId: () => inspectingTenantId,
+        getLeadsCollection: () => leadsCollection,
+        downloadManagementCsv,
+        formatINR,
+        escapeHtml,
+        todayStr: () => todayStr,
+        selectedReportingMonth,
+        reportingMonthOfLead,
+        isFeatureEnabled,
+        requireFeatureAccess
+    };
 
 
 // Progressive Web App install action. Keep the button functional even when the

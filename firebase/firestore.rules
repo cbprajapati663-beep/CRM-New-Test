@@ -1,0 +1,107 @@
+rules_version = '2';
+
+// Heritage FinTech Core — Production Reference Firestore Security Rules
+// Prerequisite: Migrate client/staff logins to Firebase Authentication with
+// custom claims: { role: 'superadmin' | 'tenant_admin' | 'staff', tenantId: '<id>' }
+// See /docs/FIREBASE_SECURITY_MIGRATION_GUIDE.md before deploying.
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function role() {
+      return isSignedIn() ? request.auth.token.role : '';
+    }
+
+    function userTenantId() {
+      return isSignedIn() ? request.auth.token.tenantId : '';
+    }
+
+    function isSuperAdmin() {
+      return role() == 'superadmin';
+    }
+
+    function isTenantAdmin(tenantId) {
+      return isSignedIn() && (isSuperAdmin() || (role() == 'tenant_admin' && userTenantId() == tenantId));
+    }
+
+    function isTenantMember(tenantId) {
+      return isSignedIn() && tenantId is string && tenantId.size() > 0 && (isSuperAdmin() || userTenantId() == tenantId);
+    }
+
+    function canManageTenantData(tenantId) {
+      return isTenantMember(tenantId) && role() in ['superadmin', 'tenant_admin', 'staff'];
+    }
+
+    function incomingTenantId() {
+      return request.resource.data.tenantId;
+    }
+
+    function existingTenantId() {
+      return resource.data.tenantId;
+    }
+
+    // Tenant records (agency profile, plan, feature flags). Never expose password hashes to other tenants.
+    match /tenants/{tenantId} {
+      allow read: if isTenantMember(tenantId);
+      allow create, delete: if isSuperAdmin();
+      allow update: if isSuperAdmin() || (
+        isTenantAdmin(tenantId) &&
+        !request.resource.data.diff(resource.data).affectedKeys()
+          .hasAny(['plan', 'status', 'expiryDate', 'features', 'maxStaff', 'maxBranches'])
+      );
+
+      match /staff/{staffId} {
+        allow read: if isTenantMember(tenantId);
+        allow create, update, delete: if isTenantAdmin(tenantId);
+      }
+
+      match /branches/{branchId} {
+        allow read: if isTenantMember(tenantId);
+        allow create, update, delete: if isTenantAdmin(tenantId);
+      }
+    }
+
+    // Customer leads — strictly isolated by tenantId.
+    match /leads/{leadId} {
+      allow read: if isTenantMember(existingTenantId());
+      allow create: if canManageTenantData(incomingTenantId()) &&
+        request.resource.data.tenantId is string &&
+        request.resource.data.tenantId.size() > 0;
+      allow update: if isTenantMember(existingTenantId()) &&
+        incomingTenantId() == existingTenantId() &&
+        canManageTenantData(existingTenantId());
+      allow delete: if isTenantAdmin(existingTenantId());
+
+      // Immutable audit activity log per lead.
+      match /activity/{activityId} {
+        allow read: if isTenantMember(get(/databases/$(database)/documents/leads/$(leadId)).data.tenantId);
+        allow create: if canManageTenantData(get(/databases/$(database)/documents/leads/$(leadId)).data.tenantId);
+        allow update, delete: if false;
+      }
+    }
+
+    // Staff account lookup records — restrict to superadmin and owning tenant admin.
+    match /staffAccounts/{accountId} {
+      allow read: if isSuperAdmin() || (isTenantAdmin(resource.data.tenantId));
+      allow create, update: if isSuperAdmin() || isTenantAdmin(incomingTenantId());
+      allow delete: if isSuperAdmin() || isTenantAdmin(resource.data.tenantId);
+    }
+
+    // Payout security hashes — never allow public reads or cross-tenant writes.
+    match /payoutSecurity/{docId} {
+      allow read, write: if isSuperAdmin() || (
+        isSignedIn() &&
+        role() == 'tenant_admin' &&
+        docId == 'user_' + userTenantId()
+      );
+    }
+
+    // Deny everything else by default.
+    match /{document=**} {
+      allow read, write: if false;
+    }
+  }
+}

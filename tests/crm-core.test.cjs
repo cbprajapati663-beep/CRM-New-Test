@@ -1,0 +1,164 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const path = require('node:path');
+const vm = require('node:vm');
+const crypto = require('node:crypto');
+
+const ROOT = path.resolve(__dirname, '..');
+
+function loadUpgradesHarness() {
+  const storage = new Map();
+  const mockDocument = {
+    readyState: 'loading',
+    addEventListener: () => {},
+    getElementById: () => null,
+    querySelectorAll: () => [],
+    createElement: () => ({ style: {}, classList: { toggle: () => {} }, setAttribute: () => {}, appendChild: () => {}, click: () => {}, remove: () => {} }),
+    createElementNS: () => ({ setAttribute: () => {}, appendChild: () => {} }),
+    body: { appendChild: () => {} }
+  };
+  const mockWindow = {
+    crypto: crypto.webcrypto,
+    document: mockDocument,
+    setTimeout: () => 0
+  };
+  const sandbox = {
+    window: mockWindow,
+    document: mockDocument,
+    localStorage: {
+      getItem: (k) => storage.get(k) || null,
+      setItem: (k, v) => storage.set(k, String(v)),
+      removeItem: (k) => storage.delete(k)
+    },
+    TextEncoder,
+    TextDecoder,
+    Blob,
+    URL,
+    btoa: (s) => Buffer.from(s, 'binary').toString('base64'),
+    atob: (s) => Buffer.from(s, 'base64').toString('binary'),
+    console
+  };
+  const code = fs.readFileSync(path.join(ROOT, 'assets/js/crm-upgrades.js'), 'utf8');
+  vm.runInNewContext(code, sandbox, { filename: 'assets/js/crm-upgrades.js' });
+  return mockWindow.hafUpgrades;
+}
+
+test('AES-GCM encrypted backup round-trip and wrong-passphrase rejection', async () => {
+  const upgrades = loadUpgradesHarness();
+  const sample = {
+    product: 'Heritage FinTech Core',
+    backupVersion: 2,
+    scope: 'demo-tenant',
+    leads: [{ docId: 'abc', name: 'Rajesh Patel', mobile: '9876543210', loanAmount: 500000 }]
+  };
+  const encrypted = await upgrades.crypto.encryptBackupPayload(sample, 'StrongPass#2026');
+  assert.equal(encrypted.format, 'haf-encrypted-backup-v1');
+  assert.equal(encrypted.cipher, 'AES-GCM-256');
+  assert.ok(encrypted.salt && encrypted.iv && encrypted.data);
+  assert.ok(!JSON.stringify(encrypted).includes('Rajesh Patel'));
+
+  const decrypted = await upgrades.crypto.decryptBackupPayload(encrypted, 'StrongPass#2026');
+  assert.equal(decrypted.leads.length, 1);
+  assert.equal(decrypted.leads[0].name, 'Rajesh Patel');
+
+  await assert.rejects(() => upgrades.crypto.decryptBackupPayload(encrypted, 'WrongPassword99'));
+});
+
+test('WhatsApp URL normalization handles 10-digit, 12-digit, and invalid numbers', () => {
+  const upgrades = loadUpgradesHarness();
+  const norm = upgrades.helpers.normalizeWhatsAppUrl;
+  assert.equal(norm('9876543210'), 'https://wa.me/919876543210');
+  assert.equal(norm('+91 98765-43210', 'Hi test'), 'https://wa.me/919876543210?text=Hi%20test');
+  assert.equal(norm('919876543210'), 'https://wa.me/919876543210');
+  assert.equal(norm('12345'), '');
+  assert.equal(norm(''), '');
+});
+
+test('Amortization schedule handles 0% interest and normal auto-loan rates accurately', () => {
+  const upgrades = loadUpgradesHarness();
+  const zero = upgrades.helpers.buildAmortizationYearly(120000, 0, 24);
+  assert.equal(Math.round(zero.emi), 5000);
+  assert.equal(zero.years.length, 2);
+  assert.equal(Math.round(zero.years[1].balance), 0);
+
+  const normal = upgrades.helpers.buildAmortizationYearly(500000, 10.5, 60);
+  assert.ok(normal.emi > 10700 && normal.emi < 10800);
+  assert.equal(normal.years.length, 5);
+  assert.ok(normal.years[4].balance < 1);
+});
+
+test('HTML integrity across index.html and admin/index.html', () => {
+  for (const rel of ['index.html', 'admin/index.html']) {
+    const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    // Documents button enabled, dealer print bug fixed, password masked
+    assert.ok(html.includes('id="btnOpenDocuments"'), `${rel}: Documents button missing`);
+    assert.ok(html.includes("printSelectedDocument('printableDealerArea')"), `${rel}: Dealer print target wrong`);
+    assert.ok(/<input[^>]*type="password"[^>]*id="t_password"|<input[^>]*id="t_password"[^>]*type="password"/.test(html), `${rel}: t_password should be masked`);
+    // Upgrade assets and sections wired
+    assert.ok(html.includes('assets/css/upgrades.css'), `${rel}: upgrades.css missing`);
+    assert.ok(html.includes('assets/js/crm-upgrades.js'), `${rel}: crm-upgrades.js missing`);
+    assert.ok(html.includes('id="tabAnalytics"'), `${rel}: tabAnalytics missing`);
+    assert.ok(html.includes('id="view-analytics"'), `${rel}: view-analytics missing`);
+    assert.ok(html.includes('id="backupRestoreModal"'), `${rel}: backupRestoreModal missing`);
+    assert.ok(html.includes('id="messageTemplatesModal"'), `${rel}: messageTemplatesModal missing`);
+
+    // Ensure no duplicate id attributes
+    const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
+    const seen = new Set();
+    const dupes = new Set();
+    for (const id of ids) {
+      if (seen.has(id)) dupes.add(id);
+      seen.add(id);
+    }
+    assert.deepEqual([...dupes], [], `${rel}: duplicate IDs found: ${[...dupes].join(', ')}`);
+  }
+});
+
+test('Firebase security reference files exist and deny by default', () => {
+  const fsRules = fs.readFileSync(path.join(ROOT, 'firebase/firestore.rules'), 'utf8');
+  const stRules = fs.readFileSync(path.join(ROOT, 'firebase/storage.rules'), 'utf8');
+  assert.ok(fsRules.includes('allow read, write: if false;'));
+  assert.ok(fsRules.includes('match /leads/{leadId}'));
+  assert.ok(stRules.includes('allow read, write: if false;'));
+  assert.ok(stRules.includes('15 * 1024 * 1024'));
+});
+
+test('Live server security headers, health endpoint, and access boundaries', async () => {
+  const base = 'http://127.0.0.1:3000';
+  const health = await fetch(`${base}/api/health`);
+  assert.equal(health.status, 200);
+  const hJson = await health.json();
+  assert.equal(hJson.ok, true);
+  assert.equal(health.headers.get('x-content-type-options'), 'nosniff');
+  assert.equal(health.headers.get('x-powered-by'), null);
+
+  // Private files stay blocked
+  for (const blocked of ['/server.js', '/package.json', '/.env.example', '/firebase/firestore.rules']) {
+    const res = await fetch(`${base}${blocked}`);
+    assert.equal(res.status, 404, `${blocked} must return 404`);
+  }
+
+  // New public upgrade assets are served cleanly
+  for (const pub of ['/', '/admin/', '/assets/css/upgrades.css', '/assets/js/crm-upgrades.js']) {
+    const res = await fetch(`${base}${pub}`);
+    assert.equal(res.status, 200, `${pub} must return 200`);
+  }
+
+  // Auth boundaries
+  const unauthChange = await fetch(`${base}/api/admin/change-password`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ oldPassword: 'a', newPassword: 'Password1' })
+  });
+  assert.equal(unauthChange.status, 401);
+
+  const crossOrigin = await fetch(`${base}/api/admin/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: 'https://evil.example' },
+    body: JSON.stringify({ password: 'test' })
+  });
+  assert.equal(crossOrigin.status, 403);
+});

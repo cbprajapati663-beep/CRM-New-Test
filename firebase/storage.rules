@@ -1,0 +1,46 @@
+rules_version = '2';
+
+// Heritage FinTech Core — Production Reference Firebase Storage Security Rules
+// Prerequisite: Firebase Authentication with { role, tenantId } custom claims.
+service firebase.storage {
+  match /b/{bucket}/o {
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isTenantMember(tenantId) {
+      return isSignedIn() && (
+        request.auth.token.role == 'superadmin' ||
+        request.auth.token.tenantId == tenantId
+      );
+    }
+
+    function isAllowedDocumentType() {
+      return request.resource.contentType.matches('application/pdf') ||
+        request.resource.contentType.matches('image/(jpeg|jpg|png|webp)') ||
+        request.resource.contentType.matches('text/(plain|csv)') ||
+        request.resource.contentType.matches('application/vnd\\.openxmlformats-officedocument\\.(wordprocessingml\\.document|spreadsheetml\\.sheet)') ||
+        request.resource.contentType.matches('application/(msword|vnd\\.ms-excel)');
+    }
+
+    function isValidDocumentSize() {
+      return request.resource.size > 0 && request.resource.size <= 15 * 1024 * 1024;
+    }
+
+    // Matches app upload path: customer-documents/<tenantId>/<leadId>/<timestamp>_<index>_<filename>
+    match /customer-documents/{tenantId}/{leadId}/{fileName} {
+      allow read: if isTenantMember(tenantId);
+      allow create, update: if isTenantMember(tenantId) && isAllowedDocumentType() && isValidDocumentSize();
+      allow delete: if isSignedIn() && (
+        request.auth.token.role == 'superadmin' ||
+        (request.auth.token.role == 'tenant_admin' && request.auth.token.tenantId == tenantId)
+      );
+    }
+
+    // Deny everything else by default.
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}

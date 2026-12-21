@@ -15,6 +15,42 @@
   const button = document.getElementById('loginSubmit');
   const errorBox = document.getElementById('loginError');
 
+  const PASSWORD_ITERATIONS = 120000;
+
+  function bytesToHex(bytes) {
+    return Array.from(new Uint8Array(bytes)).map(b => b.toString(16).padStart(2, '0')).join('');
+  }
+
+  function hexToBytes(hex) {
+    const clean = String(hex || '');
+    const out = new Uint8Array(Math.floor(clean.length / 2));
+    for (let i = 0; i < out.length; i++) out[i] = parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+    return out;
+  }
+
+  function timingSafeEqualStr(a, b) {
+    const sa = String(a || '');
+    const sb = String(b || '');
+    if (sa.length !== sb.length || sa.length === 0) return false;
+    let diff = 0;
+    for (let i = 0; i < sa.length; i++) diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+    return diff === 0;
+  }
+
+  async function verifyTenantPassword(password, user) {
+    if (!user || !password) return false;
+    if (user.passwordHash && user.salt) {
+      const salt = hexToBytes(user.salt);
+      const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(password), 'PBKDF2', false, ['deriveBits']);
+      const bits = await crypto.subtle.deriveBits({ name: 'PBKDF2', salt, iterations: PASSWORD_ITERATIONS, hash: 'SHA-256' }, key, 256);
+      return timingSafeEqualStr(bytesToHex(bits), user.passwordHash);
+    }
+    if (typeof user.password === 'string' && user.password.length > 0) {
+      return timingSafeEqualStr(user.password, password);
+    }
+    return false;
+  }
+
   form.addEventListener('submit', async function (event) {
     event.preventDefault();
     errorBox.style.display = 'none';
@@ -28,10 +64,13 @@
       if (snapshot.empty) throw new Error('Invalid tenant ID or password.');
       const doc = snapshot.docs[0];
       const user = { docId: doc.id, ...doc.data() };
-      if (user.password !== password) throw new Error('Invalid tenant ID or password.');
+      const valid = await verifyTenantPassword(password, user);
+      if (!valid) throw new Error('Invalid tenant ID or password.');
       if (user.status === 'Suspended') throw new Error('This workspace is suspended. Please contact your service provider.');
-      // Do not persist the tenant's password in the browser session object.
+      // Do not persist tenant credentials or hashes in the browser session object.
       delete user.password;
+      delete user.passwordHash;
+      delete user.salt;
       localStorage.setItem('haf_active_session_user_v2', JSON.stringify(user));
       window.location.replace('../index.html');
     } catch (error) {
