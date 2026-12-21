@@ -81,7 +81,7 @@ jobs:
           assert.ok(html.includes('rel="manifest" href="manifest.json"'), 'PWA manifest link is missing');
           const ids = [...html.matchAll(/\bid=["']([^"']+)["']/g)].map(match => match[1]);
           assert.equal(new Set(ids).size, ids.length, 'Duplicate HTML IDs found');
-          const handlers = [...new Set([...html.matchAll(/\bon(?:click|change|submit)\s*=\s*["']\s*([A-Za-z_$][\w$]*)\s*\\(/g)].map(match => match[1]))];
+          const handlers = [...new Set([...html.matchAll(/\bon(?:click|change|submit)\s*=\s*["']\s*([A-Za-z_$][\w$]*)\s*\(/g)].map(match => match[1]))];
           // Inline handlers can be implemented by any first-party script loaded by index.html.
           const localScriptFiles = [...html.matchAll(/<script\b[^>]*\bsrc=["']([^"']+)["'][^>]*>/gi)]
             .map(match => match[1].split('?')[0])
@@ -93,7 +93,7 @@ jobs:
             .map(src => fs.readFileSync(src, 'utf8'));
           const declared = new Set(loadedScripts.flatMap(source => [
             ...[...source.matchAll(/window\s*\.\s*([A-Za-z_$][\w$]*)\s*=/g)].map(match => match[1]),
-            ...[...source.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\\(/g)].map(match => match[1])
+            ...[...source.matchAll(/\bfunction\s+([A-Za-z_$][\w$]*)\s*\(/g)].map(match => match[1])
           ]));
           const missingHandlers = handlers.filter(name => !declared.has(name));
           assert.deepEqual(missingHandlers, [], 'Inline event handlers missing from loaded local scripts: ' + missingHandlers.join(', '));
