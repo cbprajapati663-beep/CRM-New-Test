@@ -281,7 +281,7 @@
                 return;
             }
             if (!cfg.oauthConfigured || !cfg.tokenEncryptionConfigured || !cfg.appId || !cfg.configId) {
-                setStatus('info', 'Live Meta Embedded Signup is paused until META_APP_ID, META_APP_SECRET, META_EMBEDDED_SIGNUP_CONFIG_ID, and META_TOKEN_ENCRYPTION_KEY are set on Render Staging.');
+                setStatus('info', 'Not Configured in this preview. Live Meta Embedded Signup is enabled only after server credentials are configured in Render Staging.');
                 return;
             }
             bindMetaMessageListener();

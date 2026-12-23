@@ -10,7 +10,7 @@
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#0b1728">
     <link rel="stylesheet" href="assets/css/styles.css?v=admin-login-width-fix-20261026-1">
-    <link rel="stylesheet" href="assets/css/upgrades.css?v=20261222-1">
+    <link rel="stylesheet" href="assets/css/upgrades.css?v=20261223-3">
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-storage-compat.js"></script>
@@ -89,6 +89,7 @@
     <button class="tab-link" id="tabWorkflow" onclick="switchView('workflow')">⚙️ Smart Workflow <span class="tab-badge" id="badge-workflow-count">0</span></button>
     <button class="tab-link" id="tabAnalytics" onclick="switchView('analytics')">📈 Analytics & Insights</button>
     <button class="tab-link" id="tabAutomation" onclick="switchView('automation')">⚡ Automation & Lender Hub</button>
+    <button class="tab-link" id="tabInsurance" onclick="switchView('insurance')">🛡️ Insurance <span class="tab-badge" id="badge-insurance-count">0</span></button>
 </div>
 
 <!-- Operational Stats Bar -->
@@ -125,6 +126,21 @@
     <div class="metric-card" id="adminMetricDueToday"><div class="metric-title">Due Today</div><div class="metric-value" style="color:#fbbf24;" id="m-today-followups">0</div></div>
     <div class="metric-card" id="adminMetricNoFollowup"><div class="metric-title">No Follow-up Scheduled</div><div class="metric-value" id="m-no-followups">0</div></div>
     <div class="metric-card" id="adminMetricDocsPending"><div class="metric-title">Documents Pending</div><div class="metric-value" id="m-docs-pending">0</div></div>
+    <div class="metric-card haf-hl-metric-card" id="homeLoanDashboardCard">
+        <div class="haf-hl-metric-head">
+            <div class="metric-title" style="color:var(--primary);margin:0;">🏠 Home Loan Summary (Selected Month)</div>
+            <span class="haf-pill warn" style="font-size:0.62rem;">Separate Product Metrics</span>
+        </div>
+        <div class="haf-hl-metric-subgrid">
+            <div class="haf-hl-mini-stat"><span>Total Leads</span><strong id="hl-m-total">0</strong></div>
+            <div class="haf-hl-mini-stat"><span>Login Cases</span><strong id="hl-m-login" style="color:#38bdf8;">0</strong></div>
+            <div class="haf-hl-mini-stat"><span>Under Process</span><strong id="hl-m-process" style="color:#c084fc;">0</strong></div>
+            <div class="haf-hl-mini-stat"><span>Sanctioned</span><strong id="hl-m-sanctioned" style="color:#4ade80;">0</strong></div>
+            <div class="haf-hl-mini-stat"><span>Disbursed</span><strong id="hl-m-disbursed" style="color:#10b981;">0</strong></div>
+            <div class="haf-hl-mini-stat"><span>Disbursed Amt</span><strong id="hl-m-disb-amt" style="color:var(--primary);">₹0</strong></div>
+            <div class="haf-hl-mini-stat"><span>Rejected</span><strong id="hl-m-rejected" style="color:#fca5a5;">0</strong></div>
+        </div>
+    </div>
 </div>
 
 <!-- VIEW 1: Main Container -->
@@ -151,7 +167,18 @@
                     </div>
                 </div>
 
-                <div class="form-group" style="display: flex; gap: 8px;">
+                <div class="form-group">
+                    <label for="financeProduct" style="color:var(--primary);font-weight:700;">Finance Product *</label>
+                    <select id="financeProduct">
+                        <option value="New Car Finance">New Car Finance</option>
+                        <option value="Used Car Finance">Used Car Finance</option>
+                        <option value="Commercial Vehicle Finance">Commercial Vehicle Finance</option>
+                        <option value="Car Refinance">Car Refinance</option>
+                        <option value="Home Loan">Home Loan</option>
+                    </select>
+                </div>
+
+                <div class="form-group" id="vehicleSpecificFields" style="display: flex; gap: 8px;">
                     <div style="flex: 1;">
                         <label>Vehicle Model</label>
                         <input type="text" id="vehModel" placeholder="e.g. Swift / Bolero">
@@ -166,13 +193,71 @@
                             <option value="New">New</option>
                             <option value="Used">Used</option>
                             <option value="Commercial">Commercial</option>
+                            <option value="Refinance">Refinance</option>
+                            <option value="Home Loan">Home Loan</option>
                         </select>
+                    </div>
+                </div>
+
+                <div id="homeLoanFieldsSection" class="haf-hl-inline-box" aria-label="Home Loan Details">
+                    <div class="section-title" style="margin-top:0;color:var(--primary);">🏠 Home Loan Details</div>
+                    <div class="haf-hl-inline-grid">
+                        <div>
+                            <label for="hlLoanPurpose">Loan Purpose</label>
+                            <select id="hlLoanPurpose">
+                                <option value="Purchase">Purchase</option>
+                                <option value="Construction">Construction</option>
+                                <option value="Plot + Construction">Plot + Construction</option>
+                                <option value="Balance Transfer">Balance Transfer</option>
+                                <option value="Home Loan Top-up">Home Loan Top-up</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="hlPropertyStatus">Property Status</label>
+                            <select id="hlPropertyStatus">
+                                <option value="Ready to Move">Ready to Move</option>
+                                <option value="Under Construction">Under Construction</option>
+                                <option value="Resale">Resale</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="hlPropertyValue">Property Value (₹)</label>
+                            <input type="number" id="hlPropertyValue" min="0" placeholder="e.g. 6000000">
+                        </div>
+                        <div>
+                            <label for="hlPropertyType">Property Type</label>
+                            <input type="text" id="hlPropertyType" placeholder="Flat / Bungalow / Plot">
+                        </div>
+                        <div style="grid-column:1 / -1;">
+                            <label for="hlPropertyLocation">Property Location</label>
+                            <input type="text" id="hlPropertyLocation" placeholder="Area / Locality / City">
+                        </div>
+                        <div>
+                            <label for="hlEmploymentType">Employment Type</label>
+                            <select id="hlEmploymentType">
+                                <option value="Salaried">Salaried</option>
+                                <option value="Self-employed">Self-employed</option>
+                                <option value="Business">Business</option>
+                            </select>
+                        </div>
+                        <div>
+                            <label for="hlMonthlyIncome">Monthly Income (₹)</label>
+                            <input type="number" id="hlMonthlyIncome" min="0" placeholder="e.g. 85000">
+                        </div>
+                        <div>
+                            <label for="hlExistingEmi">Existing EMI (₹)</label>
+                            <input type="number" id="hlExistingEmi" min="0" placeholder="e.g. 12000">
+                        </div>
+                        <div>
+                            <label for="hlPreferredBank">Preferred Bank / NBFC</label>
+                            <input type="text" id="hlPreferredBank" placeholder="e.g. HDFC / SBI / ICICI">
+                        </div>
                     </div>
                 </div>
 
                 <div class="form-group" style="display: flex; gap: 8px;">
                     <div style="flex: 1;">
-                        <label>Requested Loan (₹) *</label>
+                        <label id="lblLoanAmount">Requested Loan (₹) *</label>
                         <input type="number" id="loanAmount" required placeholder="e.g. 500000" oninput="syncApproveAmountDefault()">
                     </div>
                     <div style="flex: 1;">
@@ -685,6 +770,16 @@
             </div>
             <div style="display:flex; gap:10px; align-items:center; flex-wrap:wrap;">
                 <div>
+                    <select id="payoutProductFilter" aria-label="Payout Product Filter" style="width:185px; padding:5px 8px;">
+                        <option value="All">All Products</option>
+                        <option value="New Car Finance">New Car Finance</option>
+                        <option value="Used Car Finance">Used Car Finance</option>
+                        <option value="Commercial Vehicle Finance">Commercial Vehicle Finance</option>
+                        <option value="Car Refinance">Car Refinance</option>
+                        <option value="Home Loan">Home Loan</option>
+                    </select>
+                </div>
+                <div>
                     <input type="month" id="payoutMonthFilter" onchange="renderPayoutDeskTable()" style="width:150px; padding:5px 8px;">
                 </div>
                 <button class="btn-action" onclick="document.getElementById('payoutMonthFilter').value=''; renderPayoutDeskTable();">All Months</button>
@@ -717,6 +812,92 @@
             </div>
         </div>
 
+        <div id="hlPayoutBreakdownSection" class="haf-hl-payout-section" aria-label="Home Loan Product-Wise Payout Breakdown">
+            <div class="haf-hl-metric-head">
+                <div>
+                    <strong style="color:var(--primary);font-size:0.92rem;">🏠 Home Loan — Product-Wise Payout Breakdown</strong>
+                    <div style="color:var(--text-muted);font-size:0.74rem;margin-top:2px;">Calculated independently from Car Finance commissions (excluded from the Car Finance cards above).</div>
+                </div>
+                <span class="haf-pill ok" style="font-size:0.65rem;">Isolated Commission Ledger</span>
+            </div>
+            <div class="haf-hl-payout-grid">
+                <div class="haf-hl-mini-stat"><span>Total HL Disbursements</span><strong id="hl-pay-disb">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Gross HL Commission</span><strong id="hl-pay-gross" style="color:var(--primary);">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Dealer / DSA Share</span><strong id="hl-pay-dealer" style="color:#fca5a5;">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Employee Share</span><strong id="hl-pay-emp" style="color:#fbbf24;">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Other Deductions</span><strong id="hl-pay-other" style="color:#f87171;">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Net Heritage Comm</span><strong id="hl-pay-net" style="color:#4ade80;">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Paid Amount</span><strong id="hl-pay-paid" style="color:#38bdf8;">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Pending Payout</span><strong id="hl-pay-pending" style="color:#c084fc;">₹0</strong></div>
+            </div>
+            <details class="haf-hl-rules-details">
+                <summary>⚙️ Configure Home Loan Commission Rules by Bank / NBFC</summary>
+                <div class="haf-hl-rules-form" id="hlBankRulesForm">
+                    <div><label class="haf-field-label" for="hlRuleBank">Bank / NBFC</label><input id="hlRuleBank" type="text" class="haf-input" placeholder="e.g. HDFC Bank"></div>
+                    <div><label class="haf-field-label" for="hlRulePct">Comm %</label><input id="hlRulePct" type="number" step="0.01" min="0" max="100" class="haf-input" placeholder="0.50"></div>
+                    <div><label class="haf-field-label" for="hlRuleFlat">Flat / File (₹)</label><input id="hlRuleFlat" type="number" min="0" class="haf-input" placeholder="0"></div>
+                    <div><label class="haf-field-label" for="hlRuleDealer">Dealer Share (₹)</label><input id="hlRuleDealer" type="number" min="0" class="haf-input" placeholder="0"></div>
+                    <div><label class="haf-field-label" for="hlRuleEmployee">Employee Share (₹)</label><input id="hlRuleEmployee" type="number" min="0" class="haf-input" placeholder="0"></div>
+                    <div><label class="haf-field-label" for="hlRuleOther">Other Ded. (₹)</label><input id="hlRuleOther" type="number" min="0" class="haf-input" placeholder="0"></div>
+                    <div><button type="button" id="hlRuleSaveBtn" class="btn-action" style="width:100%;background:var(--primary);color:#111;font-weight:700;">Save Rule</button></div>
+                </div>
+                <div class="haf-hl-table-wrap">
+                    <table>
+                        <thead>
+                            <tr><th>Bank / NBFC</th><th>Comm %</th><th>Flat / File</th><th>Dealer Share</th><th>Employee Share</th><th>Other Ded.</th><th>Action</th></tr>
+                        </thead>
+                        <tbody id="hlBankRulesBody">
+                            <tr><td colspan="7" style="text-align:center;color:var(--text-muted);padding:10px;">No Bank/NBFC Home Loan commission rules configured yet.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </details>
+        </div>
+
+        <div id="insPayoutBreakdownSection" class="haf-ins-payout-section" aria-label="Insurance Commission & Payout Breakdown">
+            <div class="haf-hl-metric-head">
+                <div>
+                    <strong style="color:#38bdf8;font-size:0.92rem;">🛡️ Insurance — Independent Commission & Payout Breakdown</strong>
+                    <div style="color:var(--text-muted);font-size:0.74rem;margin-top:2px;">Strictly isolated from Car Finance and Home Loan commissions.</div>
+                </div>
+                <span class="haf-pill ok" style="font-size:0.65rem;border-color:rgba(56,189,248,0.45);color:#7dd3fc;">Separate Insurance Ledger</span>
+            </div>
+            <div class="haf-ins-payout-grid">
+                <div class="haf-hl-mini-stat"><span>Total Insurance Premium</span><strong id="ins-pay-premium">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Gross Insurance Comm</span><strong id="ins-pay-gross" style="color:var(--primary);">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Dealer / Agent Share</span><strong id="ins-pay-dealer" style="color:#fca5a5;">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Employee Share</span><strong id="ins-pay-emp" style="color:#fbbf24;">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Other Deductions</span><strong id="ins-pay-other" style="color:#f87171;">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Net Heritage Comm</span><strong id="ins-pay-net" style="color:#4ade80;">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Paid Amount</span><strong id="ins-pay-paid" style="color:#38bdf8;">₹0</strong></div>
+                <div class="haf-hl-mini-stat"><span>Pending Payout</span><strong id="ins-pay-pending" style="color:#c084fc;">₹0</strong></div>
+            </div>
+            <div id="insPayoutPoliciesWrap" class="haf-hl-table-wrap" style="margin-top:12px;"></div>
+            <details class="haf-hl-rules-details">
+                <summary style="color:#7dd3fc;">⚙️ Configure Insurance Commission Rules by Company & Product</summary>
+                <div class="haf-hl-rules-form" id="insCommissionRulesForm">
+                    <div><label class="haf-field-label" for="insRuleCompany">Insurance Company</label><input id="insRuleCompany" type="text" class="haf-input" placeholder="e.g. HDFC ERGO / Star Health"></div>
+                    <div><label class="haf-field-label" for="insRuleProduct">Insurance Product</label><select id="insRuleProduct" class="haf-input"></select></div>
+                    <div><label class="haf-field-label" for="insRulePct">Comm %</label><input id="insRulePct" type="number" step="0.01" min="0" max="100" class="haf-input" placeholder="15"></div>
+                    <div><label class="haf-field-label" for="insRuleFlat">Flat (₹)</label><input id="insRuleFlat" type="number" min="0" class="haf-input" placeholder="0"></div>
+                    <div><label class="haf-field-label" for="insRuleDealer">Dealer/Agent (₹)</label><input id="insRuleDealer" type="number" min="0" class="haf-input" placeholder="0"></div>
+                    <div><label class="haf-field-label" for="insRuleEmployee">Employee (₹)</label><input id="insRuleEmployee" type="number" min="0" class="haf-input" placeholder="0"></div>
+                    <div><label class="haf-field-label" for="insRuleOther">Other Ded. (₹)</label><input id="insRuleOther" type="number" min="0" class="haf-input" placeholder="0"></div>
+                    <div><button type="button" id="insRuleSaveBtn" class="btn-action" style="width:100%;background:#38bdf8;color:#082f49;font-weight:800;">Save Rule</button></div>
+                </div>
+                <div class="haf-hl-table-wrap">
+                    <table>
+                        <thead>
+                            <tr><th>Company</th><th>Product</th><th>Comm %</th><th>Flat</th><th>Dealer/Agent</th><th>Employee</th><th>Other Ded.</th><th>Action</th></tr>
+                        </thead>
+                        <tbody id="insCommissionRulesBody">
+                            <tr><td colspan="8" style="text-align:center;color:var(--text-muted);padding:10px;">No Insurance commission rules configured yet.</td></tr>
+                        </tbody>
+                    </table>
+                </div>
+            </details>
+        </div>
+
         <div class="table-responsive">
             <table>
                 <thead>
@@ -738,6 +919,11 @@
             </table>
         </div>
     </div>
+</div>
+
+<!-- VIEW 4B: INDEPENDENT INSURANCE MANAGEMENT MODULE -->
+<div id="view-insurance" style="display: none;" aria-label="Insurance Management Module">
+    <div id="insuranceModuleRoot" class="panel"></div>
 </div>
 
 <!-- VIEW 5: Today's Follow-ups -->
@@ -985,6 +1171,23 @@
                     <label style="color:var(--success); font-weight:600;">Net DSA Payout (₹)</label>
                     <input type="text" id="ep_calcNet" readonly style="background:#1a1e2b; color:var(--success); font-weight:700;">
                 </div>
+            </div>
+
+            <div id="hlPayoutModalFields" style="display:none;margin-top:8px;padding:10px;border-radius:8px;background:rgba(212,175,55,0.08);border:1px solid rgba(212,175,55,0.35);">
+                <div style="font-size:0.78rem;font-weight:700;color:var(--primary);margin-bottom:8px;">🏠 Home Loan Independent Payout Fields</div>
+                <div class="form-group" style="display:flex;gap:8px;">
+                    <div style="flex:1;"><label for="ep_hlCommPct">Comm (%)</label><input type="number" step="0.01" min="0" max="100" id="ep_hlCommPct" placeholder="0.50"></div>
+                    <div style="flex:1;"><label for="ep_hlCommFlat">Flat / Disbursement (₹)</label><input type="number" min="0" id="ep_hlCommFlat" placeholder="0"></div>
+                </div>
+                <div class="form-group" style="display:flex;gap:8px;">
+                    <div style="flex:1;"><label for="ep_hlDealerShare">Dealer / DSA Share (₹)</label><input type="number" min="0" id="ep_hlDealerShare" placeholder="0"></div>
+                    <div style="flex:1;"><label for="ep_hlEmployeeShare">Employee Share (₹)</label><input type="number" min="0" id="ep_hlEmployeeShare" placeholder="0"></div>
+                </div>
+                <div class="form-group" style="display:flex;gap:8px;">
+                    <div style="flex:1;"><label for="ep_hlOtherDeductions">Other Deductions (₹)</label><input type="number" min="0" id="ep_hlOtherDeductions" placeholder="0"></div>
+                    <div style="flex:1;"><label for="ep_hlPaidAmount">Paid Amount (₹)</label><input type="number" min="0" id="ep_hlPaidAmount" placeholder="0"></div>
+                </div>
+                <div id="ep_hlNetPreview" class="haf-hl-comm-preview">Gross: ₹0 · Net Heritage Comm: ₹0</div>
             </div>
 
             <div class="form-group" style="margin-top:6px;">
@@ -1866,9 +2069,11 @@
 
 <script src="assets/js/runtime-config.js?v=20261221-1"></script>
 <script src="assets/js/app.js?v=20261221-3"></script>
-<script src="assets/js/crm-upgrades.js?v=20261221-1"></script>
+<script src="assets/js/crm-upgrades.js?v=20261223-5"></script>
 <script src="assets/js/whatsapp-coexistence.js?v=20261222-1"></script>
-<script src="assets/js/next-level.js?v=20261222-1"></script>
+<script src="assets/js/next-level.js?v=20261223-3"></script>
+<script src="assets/js/home-loan.js?v=20261223-5"></script>
+<script src="assets/js/insurance.js?v=20261223-1"></script>
 <script>
   // Keep the public CRM URL client-only; expose the IT Admin login only at /admin/.
   (function () {

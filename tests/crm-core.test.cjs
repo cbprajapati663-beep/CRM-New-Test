@@ -111,6 +111,27 @@ test('HTML integrity across index.html and admin/index.html', () => {
     assert.ok(html.includes('assets/js/next-level.js'), `${rel}: next-level.js missing`);
     assert.ok(html.includes('id="backupRestoreModal"'), `${rel}: backupRestoreModal missing`);
     assert.ok(html.includes('id="messageTemplatesModal"'), `${rel}: messageTemplatesModal missing`);
+    // Home Loan integrated natively inside existing CRM (NO separate tab/page/modals)
+    assert.ok(!html.includes('id="tabHomeLoan"'), `${rel}: must NOT have separate tabHomeLoan`);
+    assert.ok(!html.includes('id="view-homeloan"'), `${rel}: must NOT have separate view-homeloan`);
+    assert.ok(!html.includes('id="hlDocsModal"'), `${rel}: must NOT have separate hlDocsModal`);
+    assert.ok(!html.includes('id="hlHistoryModal"'), `${rel}: must NOT have separate hlHistoryModal`);
+    assert.ok(html.includes('id="homeLoanDashboardCard"'), `${rel}: homeLoanDashboardCard missing`);
+    for (const hlStatId of ['hl-m-total', 'hl-m-login', 'hl-m-process', 'hl-m-sanctioned', 'hl-m-disbursed', 'hl-m-disb-amt', 'hl-m-rejected']) {
+      assert.ok(html.includes(`id="${hlStatId}"`), `${rel}: ${hlStatId} missing`);
+    }
+    assert.ok(html.includes('id="financeProduct"'), `${rel}: financeProduct missing`);
+    assert.ok(html.includes('id="homeLoanFieldsSection"'), `${rel}: homeLoanFieldsSection missing`);
+    for (const hlFieldId of ['hlLoanPurpose', 'hlPropertyValue', 'hlPropertyLocation', 'hlPropertyType', 'hlPropertyStatus', 'hlEmploymentType', 'hlMonthlyIncome', 'hlExistingEmi', 'hlPreferredBank']) {
+      assert.ok(html.includes(`id="${hlFieldId}"`), `${rel}: ${hlFieldId} missing`);
+    }
+    assert.ok(html.includes('id="payoutProductFilter"'), `${rel}: payoutProductFilter missing`);
+    assert.ok(html.includes('id="hlPayoutBreakdownSection"'), `${rel}: hlPayoutBreakdownSection missing`);
+    for (const hlPayId of ['hl-pay-disb', 'hl-pay-gross', 'hl-pay-dealer', 'hl-pay-emp', 'hl-pay-other', 'hl-pay-net', 'hl-pay-paid', 'hl-pay-pending']) {
+      assert.ok(html.includes(`id="${hlPayId}"`), `${rel}: ${hlPayId} missing`);
+    }
+    assert.ok(html.includes('id="hlPayoutModalFields"'), `${rel}: hlPayoutModalFields missing`);
+    assert.ok(html.includes('assets/js/home-loan.js'), `${rel}: home-loan.js missing`);
 
     // Ensure no duplicate id attributes
     const ids = [...html.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]);
@@ -156,9 +177,55 @@ test('Live server security headers, health endpoint, and access boundaries', asy
   }
 
   // New public upgrade assets are served cleanly
-  for (const pub of ['/', '/admin/', '/assets/css/upgrades.css', '/assets/js/crm-upgrades.js', '/assets/js/next-level.js']) {
+  for (const pub of ['/', '/admin/', '/assets/css/upgrades.css', '/assets/js/crm-upgrades.js', '/assets/js/next-level.js', '/assets/js/home-loan.js']) {
     const res = await fetch(`${base}${pub}`);
     assert.equal(res.status, 200, `${pub} must return 200`);
+  }
+
+  // HOME LOAN server module must stay blocked from static serving
+  const hlBlocked = await fetch(`${base}/server/home-loan.js`);
+  assert.equal(hlBlocked.status, 404, '/server/home-loan.js must return 404');
+
+  // HOME LOAN endpoints behave safely in preview mode and enforce auth on tenant data
+  const hlCfg = await fetch(`${base}/api/home-loan/config`);
+  assert.equal(hlCfg.status, 200);
+  const hlCfgJson = await hlCfg.json();
+  assert.equal(hlCfgJson.ok, true);
+  assert.equal(hlCfgJson.product, 'HOME LOAN');
+  assert.ok(Array.isArray(hlCfgJson.products) && hlCfgJson.products.includes('HOME LOAN'));
+  assert.equal(hlCfgJson.statuses.length, 12);
+  assert.equal(hlCfgJson.documentCatalog.length, 15);
+  assert.deepEqual(hlCfgJson.customerEligibleStatuses, ['Sanctioned', 'Disbursed']);
+
+  const hlChecklist = await fetch(`${base}/api/home-loan/checklist?employmentType=Business&loanPurpose=Construction`);
+  assert.equal(hlChecklist.status, 200);
+  const hlChkJson = await hlChecklist.json();
+  assert.equal(hlChkJson.documents.length, 15);
+  assert.equal(hlChkJson.documents.find((d) => d.key === 'approved_building_plan')?.required, true);
+  assert.equal(hlChkJson.documents.find((d) => d.key === 'business_proof')?.required, true);
+  assert.equal(hlChkJson.documents.find((d) => d.key === 'salary_slips')?.required, false);
+
+  const hlComm = await fetch(`${base}/api/home-loan/commission/calculate`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      bankNbfc: 'HDFC Bank',
+      disbursedAmount: 5000000,
+      commissionPct: 0.6,
+      commissionPerDisbursement: 2500,
+      dealerDsaShare: 5000,
+      employeeShare: 3000,
+      otherDeductions: 1000
+    })
+  });
+  assert.equal(hlComm.status, 200);
+  const hlCommJson = await hlComm.json();
+  assert.equal(hlCommJson.commission.grossCommission, 32500);
+  assert.equal(hlCommJson.commission.netHeritageCommission, 23500);
+
+  for (const protectedHl of ['/api/home-loan/cases', '/api/home-loan/summary']) {
+    const res = await fetch(`${base}${protectedHl}`);
+    assert.equal(res.status, 401, `${protectedHl} must require authentication`);
   }
 
   // Integrations status exposes booleans only
@@ -339,6 +406,9 @@ test('runtime-config.js routes GitHub Pages to Render API and keeps local same-o
     'whatsappContacts'
   ]) {
     assert.ok(rulesCode.includes(`match /${col}/`), `Missing Firestore rule for ${col}`);
+  }
+  for (const hlRule of ['match /homeLoanCases/{caseId}', 'match /statusHistory/{entryId}', 'match /homeLoanCommissions/{commId}']) {
+    assert.ok(rulesCode.includes(hlRule), `Missing Firestore rule for ${hlRule}`);
   }
 });
 
@@ -668,4 +738,432 @@ test('Merged server.js invariants: no duplicate routes/helpers, raw-body order, 
   }
 });
 
+test('HOME LOAN core logic: products, 20-field lead, customer gate, 15 docs, commission math, KPIs, and RBAC', () => {
+  const hl = require(path.join(ROOT, 'server/home-loan.js'));
+
+  // Exact 5 finance products with HOME LOAN
+  assert.deepEqual(hl.FINANCE_PRODUCTS, [
+    'New Car Finance',
+    'Used Car Finance',
+    'Commercial Vehicle Finance',
+    'Car Refinance',
+    'HOME LOAN'
+  ]);
+  assert.equal(hl.inferFinanceProduct({ vehType: 'Used' }), 'Used Car Finance');
+  assert.equal(hl.inferFinanceProduct({ vehType: 'Commercial' }), 'Commercial Vehicle Finance');
+  assert.equal(hl.inferFinanceProduct({ vehType: 'Refinance' }), 'Car Refinance');
+  assert.equal(hl.inferFinanceProduct({ vehType: 'New' }), 'New Car Finance');
+  assert.equal(hl.inferFinanceProduct({ financeProduct: 'HOME LOAN' }), 'HOME LOAN');
+  assert.equal(hl.inferFinanceProduct({ product: 'home loan' }), 'HOME LOAN');
+
+  // Strict Customer Conversion Gate
+  for (const blocked of ['New Lead', 'Documents Pending', 'Login Pending', 'Login Done', 'Under Process', 'Property Verification', 'Legal Verification', 'Technical Verification', 'Rejected', 'Cancelled']) {
+    assert.equal(hl.isHomeLoanCustomerEligible(blocked), false, `${blocked} must NOT auto-convert to Customer`);
+  }
+  assert.equal(hl.isHomeLoanCustomerEligible('Sanctioned'), true);
+  assert.equal(hl.isHomeLoanCustomerEligible('Disbursed'), true);
+
+  // Validation rejects missing name or invalid mobile
+  assert.throws(() => hl.normalizeHomeLoanLead({ applicantName: '', mobile: '9876543210' }));
+  assert.throws(() => hl.normalizeHomeLoanLead({ applicantName: 'A', mobile: '12345' }));
+
+  // Full 20-field Home Loan lead normalization & status history initialization
+  const lead = hl.normalizeHomeLoanLead({
+    applicantName: 'Suresh Mehta',
+    mobile: '+91 98765 43210',
+    alternateMobile: '9898989898',
+    email: 'Suresh@Example.com',
+    city: 'Surat',
+    state: 'Gujarat',
+    fullAddress: '12 Ring Road, Surat',
+    employmentType: 'Salaried',
+    monthlyIncome: 120000,
+    existingEmi: 15000,
+    requiredLoanAmount: 4500000,
+    propertyValue: 6000000,
+    propertyLocation: 'Vesu, Surat',
+    propertyType: '3BHK Flat',
+    propertyStatus: 'Under Construction',
+    loanPurpose: 'Purchase',
+    preferredBank: 'HDFC Bank',
+    leadSource: 'WhatsApp',
+    assignedEmployeeId: 'emp-1',
+    assignedEmployeeName: 'Kiran Patel',
+    followUpDate: '2026-12-23',
+    remarks: 'Initial enquiry',
+    applicationDate: '2026-12-10',
+    status: 'New Lead'
+  }, { tenantId: 'heritage auto finance', role: 'staff', staffId: 'emp-1' });
+
+  assert.equal(lead.product, 'HOME LOAN');
+  assert.equal(lead.mobile, '9876543210');
+  assert.equal(lead.email, 'suresh@example.com');
+  assert.equal(lead.isCustomer, false);
+  assert.equal(lead.customerStatus, 'Lead Only');
+  assert.equal(lead.documents.length, 15);
+  assert.equal(lead.statusHistory.length, 1);
+  assert.ok(lead.applicationNumber.startsWith('HL-202612-'));
+
+  // Dynamic 15-document checklist depends on Employment Type and Loan Purpose
+  const salPurchase = hl.getRequiredHomeLoanDocuments('Salaried', 'Purchase');
+  assert.equal(salPurchase.find((d) => d.key === 'salary_slips').required, true);
+  assert.equal(salPurchase.find((d) => d.key === 'form_16').required, true);
+  assert.equal(salPurchase.find((d) => d.key === 'itr').required, false);
+  assert.equal(salPurchase.find((d) => d.key === 'property_agreement').required, true);
+  assert.equal(salPurchase.find((d) => d.key === 'approved_building_plan').required, false);
+
+  const bizConst = hl.getRequiredHomeLoanDocuments('Business', 'Plot + Construction');
+  assert.equal(bizConst.find((d) => d.key === 'itr').required, true);
+  assert.equal(bizConst.find((d) => d.key === 'business_proof').required, true);
+  assert.equal(bizConst.find((d) => d.key === 'salary_slips').required, false);
+  assert.equal(bizConst.find((d) => d.key === 'approved_building_plan').required, true);
+
+  const btDocs = hl.getRequiredHomeLoanDocuments('Self-employed', 'Balance Transfer');
+  assert.equal(btDocs.find((d) => d.key === 'property_tax_receipt').required, true);
+  assert.equal(btDocs.find((d) => d.key === 'sale_deed').required, true);
+
+  // Immutable status transition history + customer eligibility transition
+  const loggedIn = hl.applyHomeLoanStatusTransition(lead, 'Login Done', { role: 'staff', staffId: 'emp-1' }, 'Logged in at HDFC');
+  assert.equal(loggedIn.isCustomer, false);
+  assert.equal(loggedIn.statusHistory.length, 2);
+  assert.equal(loggedIn.statusHistory[0].toStatus, 'New Lead');
+  assert.equal(loggedIn.statusHistory[1].fromStatus, 'New Lead');
+  assert.equal(loggedIn.statusHistory[1].toStatus, 'Login Done');
+
+  const sanctioned = hl.applyHomeLoanStatusTransition({ ...loggedIn, loanAmountApproved: 4200000 }, 'Sanctioned', { role: 'tenant_owner', tenantId: 'heritage auto finance' }, 'Sanction letter received');
+  assert.equal(sanctioned.isCustomer, true);
+  assert.equal(sanctioned.customerStatus, 'Eligible / Customer');
+  assert.equal(sanctioned.statusHistory.length, 3);
+
+  const disbursed = hl.applyHomeLoanStatusTransition({
+    ...sanctioned,
+    disbursedAmount: 4200000,
+    disbursementDate: '2026-12-22',
+    commission: hl.calculateHomeLoanCommission({
+      bankNbfc: 'HDFC Bank',
+      disbursedAmount: 4200000,
+      commissionPct: 0.5,
+      commissionPerDisbursement: 5000,
+      dealerDsaShare: 4000,
+      employeeShare: 2000,
+      otherDeductions: 500,
+      payoutStatus: 'Approved'
+    })
+  }, 'Disbursed', { role: 'tenant_admin', tenantId: 'heritage auto finance' }, 'Amount released');
+  assert.equal(disbursed.isCustomer, true);
+  assert.equal(disbursed.commission.grossCommission, 26000);
+  assert.equal(disbursed.commission.netHeritageCommission, 19500);
+
+  // Zero-floor commission protection when deductions exceed gross
+  const zeroFloor = hl.calculateHomeLoanCommission({
+    disbursedAmount: 100000,
+    commissionPct: 0.5,
+    dealerDsaShare: 9999
+  });
+  assert.equal(zeroFloor.netHeritageCommission, 0);
+
+  // Tenant isolation & RBAC checks
+  assert.equal(hl.canManageHomeLoanCommissions({ role: 'superadmin' }), true);
+  assert.equal(hl.canManageHomeLoanCommissions({ role: 'tenant_owner' }), true);
+  assert.equal(hl.canManageHomeLoanCommissions({ role: 'tenant_admin' }), true);
+  assert.equal(hl.canManageHomeLoanCommissions({ role: 'staff' }), false);
+
+  assert.equal(hl.canAccessHomeLoanRecord({ role: 'superadmin', tenantId: 'other' }, disbursed), true);
+  assert.equal(hl.canAccessHomeLoanRecord({ role: 'tenant_owner', tenantId: 'heritage auto finance' }, disbursed), true);
+  assert.equal(hl.canAccessHomeLoanRecord({ role: 'tenant_owner', tenantId: 'other tenant' }, disbursed), false);
+  assert.equal(hl.canAccessHomeLoanRecord({ role: 'staff', tenantId: 'heritage auto finance', staffId: 'emp-1' }, disbursed), true);
+  assert.equal(hl.canAccessHomeLoanRecord({ role: 'staff', tenantId: 'heritage auto finance', staffId: 'emp-2' }, disbursed), false);
+
+  // Dashboard KPIs (11), 5-product breakdown, month/year filters, reminders & employee perf
+  const summary = hl.buildHomeLoanDashboardSummary(
+    [
+      lead,
+      disbursed,
+      hl.normalizeHomeLoanLead({ applicantName: 'Old Case', mobile: '9998887776', applicationDate: '2025-05-01', requiredLoanAmount: 2000000, status: 'Rejected' }, { tenantId: 'heritage auto finance' })
+    ],
+    [
+      { vehType: 'New', loanAmount: 800000, status: 'Disbursed', disbursedAmount: 800000, disbursedDate: '2026-12-15' },
+      { vehType: 'Used', loanAmount: 400000, status: 'Login Done', leadDate: '2026-12-11' }
+    ],
+    { month: '2026-12', today: '2026-12-23' }
+  );
+  assert.equal(summary.kpis.totalLeads, 2);
+  assert.equal(summary.kpis.disbursedCases, 1);
+  assert.equal(summary.kpis.rejectedCases, 0);
+  assert.equal(summary.kpis.totalDisbursedAmount, 4200000);
+  assert.equal(summary.kpis.grossCommission, 26000);
+  assert.equal(summary.kpis.netCommission, 19500);
+  assert.equal(summary.productBreakdown.length, 5);
+  assert.equal(summary.productBreakdown.find((p) => p.product === 'New Car Finance').leads, 1);
+  assert.equal(summary.productBreakdown.find((p) => p.product === 'Used Car Finance').leads, 1);
+  assert.equal(summary.productBreakdown.find((p) => p.product === 'HOME LOAN').leads, 2);
+  assert.equal(summary.reminders.dueToday.length, 1);
+  assert.equal(summary.employeePerformance[0].employee, 'Kiran Patel');
+
+  // WhatsApp automation message & URL builder
+  const waMsg = hl.buildHomeLoanWhatsAppMessage(disbursed, 'disbursed', 'Heritage Auto Finance');
+  assert.ok(waMsg.includes('HOME LOAN') && waMsg.includes('DISBURSE'));
+  const waUrl = hl.buildHomeLoanWhatsAppUrl(disbursed.mobile, waMsg);
+  assert.ok(waUrl.startsWith('https://wa.me/919876543210?text='));
+
+  // Product-wise commission separation & independent Bank/NBFC rules inside Payout Desk
+  const bankRules = [
+    { bankNbfc: 'HDFC Bank', commissionPct: 0.5, commissionPerDisbursement: 5000, dealerDsaShare: 4000, employeeShare: 2000, otherDeductions: 500 },
+    { bankNbfc: 'SBI', commissionPct: 0.4, commissionPerDisbursement: 0, dealerDsaShare: 1000, employeeShare: 1000, otherDeductions: 0 }
+  ];
+  const payoutSummary = hl.buildHomeLoanPayoutSummary([
+    // Car Finance lead (1.5% default = 12000 gross, 2000 cut = 10000 net, Pending)
+    { vehType: 'New', status: 'Disbursed', disbursedDate: '2026-12-10', approvedAmount: 800000, commRate: 1.5, dealerCut: 2000, payoutStatus: 'Pending' },
+    // Used Car Finance lead (2.0% = 8000 gross, 1000 cut = 7000 net, Received)
+    { vehType: 'Used', status: 'Disbursed', disbursedDate: '2026-12-12', approvedAmount: 400000, commRate: 2.0, dealerCut: 1000, payoutStatus: 'Received' },
+    // Home Loan HDFC (rule: 0.5% of 40L + 5000 = 25000 gross, 4000+2000+500 = 6500 ded, 18500 net, Received)
+    { financeProduct: 'Home Loan', vehType: 'Home Loan', status: 'Disbursed', disbursedDate: '2026-12-14', approvedAmount: 4000000, disbursedAmount: 4000000, bankNbfc: 'HDFC Bank', payoutStatus: 'Received' },
+    // Home Loan SBI (rule: 0.4% of 20L = 8000 gross, 2000 ded = 6000 net, partial paid 2000 -> 4000 pending)
+    { financeProduct: 'Home Loan', vehType: 'Home Loan', status: 'Disbursed', disbursedDate: '2026-12-15', approvedAmount: 2000000, disbursedAmount: 2000000, bankNbfc: 'SBI', hlPaidAmount: 2000, payoutStatus: 'Processing' },
+    // Out-of-month Home Loan must be excluded
+    { financeProduct: 'Home Loan', vehType: 'Home Loan', status: 'Disbursed', disbursedDate: '2025-11-01', approvedAmount: 5000000, bankNbfc: 'HDFC Bank', payoutStatus: 'Pending' }
+  ], bankRules, { month: '2026-12' });
+
+  // Car finance totals strictly exclude Home Loan!
+  assert.equal(payoutSummary.carFinance.count, 2);
+  assert.equal(payoutSummary.carFinance.grossCommission, 20000);
+  assert.equal(payoutSummary.carFinance.dealerCuts, 3000);
+  assert.equal(payoutSummary.carFinance.netEarning, 17000);
+  assert.equal(payoutSummary.carFinance.receivedAmount, 7000);
+
+  // Home Loan totals strictly use Bank/NBFC rules and exclude Car Finance!
+  assert.equal(payoutSummary.homeLoan.count, 2);
+  assert.equal(payoutSummary.homeLoan.totalDisbursements, 6000000);
+  assert.equal(payoutSummary.homeLoan.grossCommission, 33000);
+  assert.equal(payoutSummary.homeLoan.dealerDsaShare, 5000);
+  assert.equal(payoutSummary.homeLoan.employeeShare, 3000);
+  assert.equal(payoutSummary.homeLoan.otherDeductions, 500);
+  assert.equal(payoutSummary.homeLoan.netHeritageCommission, 24500);
+  assert.equal(payoutSummary.homeLoan.paidAmount, 20500);
+  assert.equal(payoutSummary.homeLoan.pendingPayout, 4000);
+});
+
+test('Full-CRM audit regression fixes: payout parity, soft-delete filter, firestore rules tenant isolation, and UI filter sync', () => {
+  const hl = require(path.join(ROOT, 'server/home-loan.js'));
+
+  // 1. Stale zero hlGrossCommission must not wipe out percentage/flat Home Loan payout
+  const staleZeroPayout = hl.calculateLeadHomeLoanPayout({
+    financeProduct: 'Home Loan',
+    disbursedAmount: 4000000,
+    hlCommissionPct: 0.75,
+    hlCommissionFlat: 5000,
+    hlGrossCommission: 0,
+    hlDealerDsaShare: 10000,
+    hlEmployeeShare: 5000,
+    hlOtherDeductions: 1000,
+    payoutStatus: 'Pending'
+  });
+  assert.equal(staleZeroPayout.grossCommission, 35000);
+  assert.equal(staleZeroPayout.netHeritageCommission, 19000);
+
+  // 2. GET /api/home-loan/cases must exclude soft-deleted records by default
+  const serverSrc = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
+  assert.ok(serverSrc.includes("if (!includeDeleted && r.deleted === true) return false;"), 'GET /api/home-loan/cases must filter out soft-deleted records by default');
+
+  // 3. Firestore rules must scope tenant_owner delete permissions strictly to matching tenant
+  const rulesSrc = fs.readFileSync(path.join(ROOT, 'firebase/firestore.rules'), 'utf8');
+  assert.ok(!rulesSrc.includes("allow delete: if isTenantAdmin(resource.data.tenantId) || role() == 'tenant_owner';"), 'Unscoped tenant_owner delete rule must not exist');
+  assert.ok((rulesSrc.match(/role\(\) == 'tenant_owner' && matchesTenant\(resource\.data\.tenantId\)/g) || []).length >= 2, 'All Home Loan and Insurance delete rules must scope tenant_owner with matchesTenant');
+
+  // 4. crm-upgrades.js must isolate Home Loan in exportPayoutsCSV and coordinate Disbursed Hold/RTO + Product filters
+  const upgradesSrc = fs.readFileSync(path.join(ROOT, 'assets/js/crm-upgrades.js'), 'utf8');
+  assert.ok(upgradesSrc.includes('hlApi.calculateHomeLoanPayout(l)'), 'exportPayoutsCSV must calculate Home Loan rows via calculateHomeLoanPayout');
+  assert.ok(upgradesSrc.includes('tr.dataset.hafHideHold') && upgradesSrc.includes('tr.dataset.hafHideProd'), 'applyDisbursedFilter must coordinate with Home Loan product filter');
+  assert.ok(upgradesSrc.includes("Property Verification") && upgradesSrc.includes("Legal Verification"), 'Analytics status funnel must include Home Loan stages');
+  assert.ok(upgradesSrc.includes("isHl ? 'Home Loan' : 'Vehicle'"), 'Message templates must fallback {{vehicle}} to Home Loan for HL leads');
+
+  // 5. home-loan.js must observe closure-scoped table re-renders and wrap clearPipelineFilters
+  const hlClientSrc = fs.readFileSync(path.join(ROOT, 'assets/js/home-loan.js'), 'utf8');
+  assert.ok(hlClientSrc.includes('MutationObserver'), 'home-loan.js must observe closure-scoped app.js tables');
+  assert.ok(hlClientSrc.includes('window.clearPipelineFilters'), 'home-loan.js must reset product filter on clearPipelineFilters');
+  assert.ok(hlClientSrc.includes('extractDocIdFromRow'), 'home-loan.js must match rows by docId instead of text regex');
+  assert.ok(hlClientSrc.includes("'ep_hlPaidAmount'"), 'ep_hlPaidAmount must refresh modal payout preview');
+
+  // 6. Disbursed Revert must use iframe-safe in-app modal (no window.prompt) and support Home Loan statuses
+  assert.ok(hlClientSrc.includes('window.revertToLive = wrappedRevert'), 'home-loan.js must override prompt()-based window.revertToLive');
+  assert.ok(hlClientSrc.includes("id: 'revertStatusModal'"), 'home-loan.js must render in-app revertStatusModal');
+  assert.ok(hlClientSrc.includes("'Property Verification', 'Under Process'"), 'revert modal must allow Home Loan statuses');
+  const hlCodeOnly = hlClientSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+  assert.ok(!/\bprompt\s*\(/.test(hlCodeOnly), 'home-loan.js must not call window.prompt()');
+  assert.ok(!/\bconfirm\s*\(/.test(hlCodeOnly), 'home-loan.js must not call window.confirm()');
+  assert.ok(hlClientSrc.includes('window.deleteLead = wrappedDel'), 'home-loan.js must override confirm()-based window.deleteLead');
+  assert.ok(hlClientSrc.includes('window.reopenRejectedLead = wrappedReopen'), 'home-loan.js must override confirm()-based window.reopenRejectedLead');
+  assert.ok(hlClientSrc.includes('window.forwardLeadToNextMonth = wrappedForward'), 'home-loan.js must override prompt/confirm-based window.forwardLeadToNextMonth');
+  const upgradesCodeOnly = upgradesSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+  assert.ok(!/\bconfirm\s*\(/.test(upgradesCodeOnly), 'crm-upgrades.js must not call window.confirm()');
+});
+
+test('Insurance Management Module: HTML, products, classification, dedupe, policies, commissions, KPIs, 7 reports, RBAC, and Firestore rules', () => {
+  const ins = require(path.join(ROOT, 'server/insurance.js'));
+
+  // 1. HTML integrity across index.html and admin/index.html
+  for (const rel of ['index.html', 'admin/index.html']) {
+    const html = fs.readFileSync(path.join(ROOT, rel), 'utf8');
+    assert.ok(html.includes('id="tabInsurance"'), `${rel}: missing tabInsurance`);
+    assert.ok(html.includes('id="view-insurance"'), `${rel}: missing view-insurance`);
+    assert.ok(html.includes('id="insPayoutBreakdownSection"'), `${rel}: missing insPayoutBreakdownSection`);
+    for (const id of ['ins-pay-premium', 'ins-pay-gross', 'ins-pay-dealer', 'ins-pay-emp', 'ins-pay-other', 'ins-pay-net', 'ins-pay-paid', 'ins-pay-pending']) {
+      assert.ok(html.includes(`id="${id}"`), `${rel}: missing ${id}`);
+    }
+    assert.ok(html.includes('assets/js/insurance.js'), `${rel}: missing insurance.js script`);
+    // Home Loan remains intact and NOT converted into a separate tab
+    assert.ok(!html.includes('id="tabHomeLoan"'), `${rel}: Home Loan must stay integrated`);
+    assert.ok(html.includes('id="hlPayoutBreakdownSection"'), `${rel}: Home Loan payout section preserved`);
+  }
+
+  // 2. All 10 default products and 10 lead statuses supported
+  assert.equal(ins.DEFAULT_INSURANCE_PRODUCTS.length, 10);
+  for (const p of ['Car Insurance', 'Two Wheeler Insurance', 'Commercial Vehicle Insurance', 'Health Insurance', 'Life Insurance', 'Term Insurance', 'Travel Insurance', 'Home Insurance', 'Personal Accident Insurance', 'Other Insurance']) {
+    assert.ok(ins.DEFAULT_INSURANCE_PRODUCTS.includes(p), `Missing product: ${p}`);
+  }
+  assert.equal(ins.INSURANCE_LEAD_STATUSES.length, 10);
+
+  // 3. Website enquiry classification keeps Finance separate from Insurance
+  const carInsClass = ins.classifyWebsiteEnquiry({ formType: 'insurance', product: 'Car Insurance', remarks: 'Zero dep renewal' });
+  assert.equal(carInsClass.isInsurance, true);
+  assert.equal(carInsClass.insuranceType, 'Car Insurance');
+
+  const healthClass = ins.classifyWebsiteEnquiry({ remarks: 'Need family mediclaim health cover quote' });
+  assert.equal(healthClass.isInsurance, true);
+  assert.equal(healthClass.insuranceType, 'Health Insurance');
+
+  const financeClass = ins.classifyWebsiteEnquiry({ formType: 'finance', product: 'Home Loan', remarks: 'Need home loan for flat purchase' });
+  assert.equal(financeClass.isInsurance, false);
+  assert.equal(financeClass.route, 'finance');
+
+  const autoLoanClass = ins.classifyWebsiteEnquiry({ remarks: 'Interested in used car finance loan' });
+  assert.equal(autoLoanClass.isInsurance, false);
+  assert.equal(autoLoanClass.route, 'finance');
+
+  // 4. Duplicate insurance enquiry detection and merge history
+  const firstLead = ins.normalizeInsuranceLead({
+    customerName: 'Ramesh Patel',
+    mobile: '9876543210',
+    email: 'ramesh@example.com',
+    insuranceType: 'Car Insurance',
+    existingPolicyNumber: 'POL-2026-001',
+    estimatedPremium: 12000,
+    regNo: 'GJ01AB1234',
+    remarks: 'First web enquiry'
+  }, { tenantId: 'alpha-fin', isWebsite: true });
+  firstLead.docId = 'alpha-fin_INSL-1';
+
+  const secondLead = ins.normalizeInsuranceLead({
+    customerName: 'Ramesh Patel',
+    mobile: '+91 9876543210',
+    insuranceType: 'Car Insurance',
+    remarks: 'Second enquiry from website'
+  }, { tenantId: 'alpha-fin', isWebsite: true });
+
+  const dup = ins.findDuplicateInsuranceLead([firstLead], secondLead);
+  assert.ok(dup && dup.match && dup.match.docId === 'alpha-fin_INSL-1');
+  const merged = ins.mergeDuplicateEnquiry(dup.match, secondLead, dup.matchedOn);
+  assert.equal(merged.enquiryCount, 2);
+  assert.equal(merged.hasReEnquiry, true);
+  assert.equal(merged.enquiryHistory.length, 1);
+
+  // Cross-tenant lead must NOT match as duplicate
+  const otherTenantLead = ins.normalizeInsuranceLead({
+    customerName: 'Ramesh Patel',
+    mobile: '9876543210',
+    insuranceType: 'Car Insurance'
+  }, { tenantId: 'beta-fin', isWebsite: true });
+  assert.equal(ins.findDuplicateInsuranceLead([firstLead], otherTenantLead), null);
+
+  // 5. Policy normalization, duplicate policy prevention & renewal status
+  const rules = [
+    { insuranceCompany: 'HDFC ERGO', insuranceProduct: 'Car Insurance', commissionPct: 15, flatCommission: 500, dealerAgentShare: 400, employeeShare: 300, otherDeductions: 100 }
+  ];
+  const pol1 = ins.normalizeInsurancePolicy({
+    customerName: 'Ramesh Patel',
+    mobile: '9876543210',
+    insuranceCompany: 'HDFC ERGO',
+    insuranceProduct: 'Car Insurance',
+    policyNumber: 'HD-9901',
+    policyStartDate: '2026-12-01',
+    policyExpiryDate: '2026-12-30',
+    premiumAmount: 20000,
+    payoutStatus: 'Pending',
+    assignedEmployeeName: 'Kiran'
+  }, { tenantId: 'alpha-fin' }, rules);
+  pol1.docId = 'alpha-fin_HD-9901';
+
+  // Commission check: 15% of 20000 = 3000 + 500 flat = 3500 gross; deductions = 800; net = 2700
+  assert.equal(pol1.commissionAmount, 3500);
+  assert.equal(pol1.netHeritageCommission, 2700);
+  assert.equal(pol1.pendingPayout, 2700);
+  assert.equal(ins.computePolicyStatus(pol1, '2026-12-15'), 'Expiring Soon');
+  assert.equal(ins.computePolicyStatus(pol1, '2027-01-05'), 'Expired');
+  assert.ok(ins.findDuplicatePolicy([pol1], { tenantId: 'alpha-fin', insuranceCompany: 'HDFC ERGO', policyNumber: 'hd-9901' }));
+  assert.equal(ins.findDuplicatePolicy([pol1], { tenantId: 'beta-fin', insuranceCompany: 'HDFC ERGO', policyNumber: 'hd-9901' }), null);
+
+  // 6. Dashboard KPIs & isolated payout summary
+  const kpis = ins.buildInsuranceDashboardSummary([merged], [pol1], rules, { month: '2026-12', today: '2026-12-23' });
+  assert.equal(kpis.totalLeads, 1);
+  assert.equal(kpis.newLeads, 1);
+  assert.equal(kpis.policiesIssued, 1);
+  assert.equal(kpis.totalPremiumAmount, 20000);
+  assert.equal(kpis.totalInsuranceCommission, 3500);
+
+  const pay = ins.buildInsurancePayoutSummary([pol1], rules, { month: '2026-12' });
+  assert.equal(pay.totalPremium, 20000);
+  assert.equal(pay.grossCommission, 3500);
+  assert.equal(pay.dealerAgentShare, 400);
+  assert.equal(pay.employeeShare, 300);
+  assert.equal(pay.otherDeductions, 100);
+  assert.equal(pay.netHeritageCommission, 2700);
+  assert.equal(pay.paidAmount, 0);
+  assert.equal(pay.pendingPayout, 2700);
+
+  // 7. All 7 reports generate valid headers and rows
+  for (const rType of ['leads', 'policies', 'company', 'product', 'employee', 'commission', 'renewals']) {
+    const rep = ins.buildInsuranceReportRows(rType, [merged], [pol1], rules, { today: '2026-12-23' });
+    assert.ok(rep.headers.length >= 5, `Report ${rType} missing headers`);
+    assert.ok(rep.rows.length >= 1, `Report ${rType} expected rows`);
+  }
+
+  // 8. RBAC & tenant isolation
+  const adminAlpha = { role: 'tenant_admin', tenantId: 'alpha-fin', tenantSlug: 'alpha-fin' };
+  const adminBeta = { role: 'tenant_admin', tenantId: 'beta-fin', tenantSlug: 'beta-fin' };
+  const staffAlpha = { role: 'staff', tenantId: 'alpha-fin', tenantSlug: 'alpha-fin', staffId: 's1' };
+  const superAdmin = { role: 'superadmin', tenantId: '*' };
+
+  assert.equal(ins.canAccessInsuranceRecord(adminAlpha, pol1), true);
+  assert.equal(ins.canAccessInsuranceRecord(adminBeta, pol1), false);
+  assert.equal(ins.canAccessInsuranceRecord(superAdmin, pol1), true);
+  assert.equal(ins.canManageInsuranceCommissions(adminAlpha), true);
+  assert.equal(ins.canManageInsuranceCommissions(staffAlpha), false);
+  assert.equal(ins.canDeleteInsuranceRecord(staffAlpha), false);
+  assert.equal(ins.canDeleteInsuranceRecord(adminAlpha), true);
+
+  // 9. Firestore rules protect all Insurance collections with tenant isolation & catch-all
+  const rulesSrc = fs.readFileSync(path.join(ROOT, 'firebase/firestore.rules'), 'utf8');
+  for (const col of ['insuranceLeads', 'insurancePolicies', 'insuranceCommissionRules', 'insuranceProducts', 'insuranceWebhookQueue']) {
+    assert.ok(rulesSrc.includes(`match /${col}/`), `Missing Firestore rule for ${col}`);
+  }
+  assert.ok(rulesSrc.includes('match /enquiryHistory/{entryId}'), 'Missing enquiryHistory audit rule');
+  assert.ok(rulesSrc.includes('allow read, write: if false; // Server-only webhook retry & idempotency store'), 'Webhook queue must stay server-only');
+  assert.equal((rulesSrc.match(/role\(\) == 'tenant_owner' && matchesTenant\(resource\.data\.tenantId\)/g) || []).length >= 6, true, 'All tenant_owner delete rules must check matchesTenant');
+
+  // 10. Frontend safety: no browser alert/confirm/prompt inside insurance.js
+  const insClientSrc = fs.readFileSync(path.join(ROOT, 'assets/js/insurance.js'), 'utf8');
+  const insCodeOnly = insClientSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+  assert.ok(!/\bprompt\s*\(/.test(insCodeOnly), 'insurance.js must not call prompt()');
+  assert.ok(!/\bconfirm\s*\(/.test(insCodeOnly), 'insurance.js must not call confirm()');
+  assert.ok(!/\balert\s*\(/.test(insCodeOnly), 'insurance.js must not call alert()');
+  assert.ok(!/innerHTML/.test(insCodeOnly), 'insurance.js must not use innerHTML');
+
+  // 11. Server routes exist without disturbing legacy WhatsApp or Home Loan routes
+  const serverSrc = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
+  assert.ok(serverSrc.includes("app.post('/api/webhooks/website-insurance-enquiry'"), 'Missing website insurance webhook route');
+  assert.ok(serverSrc.includes("app.get('/api/insurance/leads'"), 'Missing insurance leads route');
+  assert.ok(serverSrc.includes("app.get('/api/insurance/policies'"), 'Missing insurance policies route');
+  assert.ok(serverSrc.includes("app.post('/api/webhooks/whatsapp'") || serverSrc.includes("'/api/webhooks/whatsapp',"), 'Legacy WhatsApp webhook preserved');
+  assert.ok(serverSrc.includes("app.get('/api/home-loan/cases'"), 'Home Loan API preserved');
+});
 

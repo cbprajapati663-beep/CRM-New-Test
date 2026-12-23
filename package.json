@@ -5,9 +5,9 @@
   "description": "Heritage FinTech Core — Professional Auto Finance CRM",
   "scripts": {
     "dev": "node server.js",
-    "build": "node --check server.js && node --check server/whatsapp-coexistence.js && node --check assets/js/runtime-config.js && node --check assets/js/app.js && node --check assets/js/crm-upgrades.js && node --check assets/js/whatsapp-coexistence.js && node --check assets/js/next-level.js && node --check assets/js/login-page.js && node --check functions/index.js && node --check sw.js",
+    "build": "node --check server.js && node --check server/whatsapp-coexistence.js && node --check server/home-loan.js && node --check server/insurance.js && node --check assets/js/runtime-config.js && node --check assets/js/app.js && node --check assets/js/crm-upgrades.js && node --check assets/js/whatsapp-coexistence.js && node --check assets/js/next-level.js && node --check assets/js/home-loan.js && node --check assets/js/insurance.js && node --check assets/js/login-page.js && node --check functions/index.js && node --check sw.js",
     "start": "node server.js",
-    "lint": "node --check server.js && node --check server/whatsapp-coexistence.js && node --check assets/js/runtime-config.js && node --check assets/js/app.js && node --check assets/js/crm-upgrades.js && node --check assets/js/whatsapp-coexistence.js && node --check assets/js/next-level.js && node --check assets/js/login-page.js && node --check functions/index.js && node --check sw.js",
+    "lint": "node --check server.js && node --check server/whatsapp-coexistence.js && node --check server/home-loan.js && node --check server/insurance.js && node --check assets/js/runtime-config.js && node --check assets/js/app.js && node --check assets/js/crm-upgrades.js && node --check assets/js/whatsapp-coexistence.js && node --check assets/js/next-level.js && node --check assets/js/home-loan.js && node --check assets/js/insurance.js && node --check assets/js/login-page.js && node --check functions/index.js && node --check sw.js",
     "test": "node --test tests/crm-core.test.cjs",
     "verify:firebase": "node scripts/verify-firebase-cutover.mjs"
   },

@@ -589,7 +589,7 @@
                 listEl.appendChild(el('div', { style: 'padding:4px 0;border-bottom:1px solid #1e2433;' },
                     '[' + String(ev.receivedAt || '').slice(0, 19).replace('T', ' ') + '] ' +
                     ev.lenderName + ' → ' + ev.leadId + ': ' + ev.status +
-                    (ev.approvedAmount ? ' (₹' + ev.approvedAmount.toLocaleString('en-IN') + ')' : '')
+                    (Number(ev.approvedAmount) > 0 ? ' (₹' + Number(ev.approvedAmount).toLocaleString('en-IN') + ')' : '')
                 ));
             });
         } catch (err) {

@@ -617,3 +617,355 @@
     white-space: pre-wrap;
     overflow-wrap: anywhere;
 }
+
+/* HOME LOAN — Seamless In-Place Product Styles (No Separate Tab/Module) */
+.haf-hl-metric-card {
+    grid-column: span 2;
+    border-color: rgba(212, 175, 55, 0.45);
+    background: linear-gradient(145deg, rgba(28, 24, 16, 0.92), rgba(14, 17, 26, 0.98));
+}
+
+.haf-hl-metric-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    margin-bottom: 8px;
+    flex-wrap: wrap;
+}
+
+.haf-hl-metric-subgrid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(92px, 1fr));
+    gap: 6px 10px;
+}
+
+.haf-hl-mini-stat {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    padding: 5px 7px;
+    border-radius: 6px;
+    background: rgba(15, 20, 32, 0.72);
+    border: 1px solid rgba(255, 255, 255, 0.06);
+}
+
+.haf-hl-mini-stat span {
+    font-size: 0.65rem;
+    color: var(--text-muted, #9ca3af);
+    text-transform: uppercase;
+    letter-spacing: 0.03em;
+}
+
+.haf-hl-mini-stat strong {
+    font-size: 0.92rem;
+    color: #f9fafb;
+    font-weight: 800;
+}
+
+.haf-hl-inline-box {
+    display: none;
+    background: rgba(212, 175, 55, 0.06);
+    border: 1px solid rgba(212, 175, 55, 0.35);
+    border-radius: 8px;
+    padding: 12px;
+    margin: 10px 0;
+}
+
+.haf-hl-inline-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 8px;
+}
+
+.haf-hl-payout-section {
+    margin: 14px 0 18px;
+    padding: 14px;
+    border-radius: 10px;
+    background: rgba(13, 18, 30, 0.95);
+    border: 1px solid rgba(212, 175, 55, 0.4);
+}
+
+.haf-hl-payout-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+}
+
+.haf-hl-rules-details {
+    margin-top: 12px;
+    border-top: 1px solid var(--card-border, #242938);
+    padding-top: 10px;
+}
+
+.haf-hl-rules-details summary {
+    cursor: pointer;
+    color: var(--primary, #d4af37);
+    font-size: 0.82rem;
+    font-weight: 700;
+}
+
+.haf-hl-rules-form {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(135px, 1fr));
+    gap: 8px;
+    margin: 10px 0;
+    align-items: end;
+}
+
+.haf-hl-comm-preview {
+    margin-top: 8px;
+    padding: 8px 10px;
+    border-radius: 7px;
+    background: rgba(212, 175, 55, 0.1);
+    border: 1px solid rgba(212, 175, 55, 0.4);
+    color: #fde68a;
+    font-size: 0.8rem;
+    font-weight: 700;
+}
+
+.haf-hl-table-wrap {
+    width: 100%;
+    overflow-x: auto;
+    -webkit-overflow-scrolling: touch;
+}
+
+@media (max-width: 768px) {
+    .haf-hl-metric-card {
+        grid-column: 1 / -1;
+    }
+    .haf-hl-inline-grid {
+        grid-template-columns: 1fr;
+    }
+    .haf-hl-payout-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+}
+
+/* ---------------- Independent Insurance Management Module ---------------- */
+.haf-ins-shell {
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+}
+
+.haf-ins-header {
+    display: flex;
+    justify-content: space-between;
+    align-items: flex-start;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
+.haf-ins-subtabs {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    border-bottom: 1px solid var(--card-border, #242938);
+    padding-bottom: 10px;
+}
+
+.haf-ins-subtab {
+    background: #141926;
+    border: 1px solid var(--card-border, #242938);
+    color: #cbd5e1;
+    border-radius: 8px;
+    padding: 7px 14px;
+    font-size: 0.8rem;
+    font-weight: 700;
+    cursor: pointer;
+    transition: all 0.15s ease;
+}
+
+.haf-ins-subtab:hover {
+    border-color: #38bdf8;
+    color: #fff;
+}
+
+.haf-ins-subtab.active {
+    background: rgba(56, 189, 248, 0.16);
+    border-color: #38bdf8;
+    color: #7dd3fc;
+}
+
+.haf-ins-kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 10px;
+}
+
+.haf-ins-kpi-card {
+    background: linear-gradient(145deg, rgba(16, 23, 38, 0.96), rgba(10, 15, 26, 0.98));
+    border: 1px solid rgba(56, 189, 248, 0.28);
+    border-radius: 10px;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+}
+
+.haf-ins-kpi-card .lbl {
+    font-size: 0.67rem;
+    text-transform: uppercase;
+    letter-spacing: 0.05em;
+    color: var(--text-muted, #9ca3af);
+    font-weight: 700;
+}
+
+.haf-ins-kpi-card .val {
+    font-size: 1.25rem;
+    font-weight: 800;
+    color: #f9fafb;
+}
+
+.haf-ins-kpi-card .val.gold { color: var(--primary, #d4af37); }
+.haf-ins-kpi-card .val.green { color: #4ade80; }
+.haf-ins-kpi-card .val.blue { color: #38bdf8; }
+.haf-ins-kpi-card .val.amber { color: #fbbf24; }
+.haf-ins-kpi-card .val.red { color: #f87171; }
+.haf-ins-kpi-card .val.purple { color: #c084fc; }
+
+.haf-ins-filter-bar {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    align-items: flex-end;
+    background: rgba(15, 20, 32, 0.85);
+    border: 1px solid var(--card-border, #242938);
+    border-radius: 10px;
+    padding: 10px 12px;
+}
+
+.haf-ins-filter-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 125px;
+}
+
+.haf-ins-filter-field label {
+    font-size: 0.66rem;
+    color: var(--text-muted, #9ca3af);
+    text-transform: uppercase;
+    font-weight: 700;
+}
+
+.haf-ins-filter-field input,
+.haf-ins-filter-field select {
+    background: #0d111a;
+    border: 1px solid var(--card-border, #242938);
+    color: #f3f4f6;
+    border-radius: 6px;
+    padding: 6px 8px;
+    font-size: 0.78rem;
+}
+
+.haf-ins-renewal-strip {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+    gap: 8px;
+    margin-bottom: 12px;
+}
+
+.haf-ins-renewal-pill {
+    background: #101624;
+    border: 1px solid var(--card-border, #242938);
+    border-radius: 8px;
+    padding: 10px 12px;
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    font-size: 0.78rem;
+    cursor: pointer;
+}
+
+.haf-ins-renewal-pill.danger { border-color: rgba(239, 68, 68, 0.45); color: #fca5a5; }
+.haf-ins-renewal-pill.warn { border-color: rgba(251, 191, 36, 0.45); color: #fde68a; }
+.haf-ins-renewal-pill.info { border-color: rgba(56, 189, 248, 0.45); color: #7dd3fc; }
+.haf-ins-renewal-pill.ok { border-color: rgba(16, 185, 129, 0.45); color: #6ee7b7; }
+
+.haf-ins-form-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+}
+
+.haf-ins-dynamic-box {
+    margin-top: 10px;
+    padding: 10px;
+    border-radius: 8px;
+    background: rgba(56, 189, 248, 0.06);
+    border: 1px solid rgba(56, 189, 248, 0.3);
+}
+
+.haf-ins-payout-section {
+    margin: 14px 0 18px;
+    padding: 14px;
+    border-radius: 10px;
+    background: rgba(10, 20, 32, 0.96);
+    border: 1px solid rgba(56, 189, 248, 0.42);
+}
+
+.haf-ins-payout-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(145px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+}
+
+.haf-ins-badge {
+    display: inline-block;
+    padding: 2px 7px;
+    border-radius: 999px;
+    font-size: 0.68rem;
+    font-weight: 700;
+    border: 1px solid rgba(148, 163, 184, 0.35);
+    background: rgba(148, 163, 184, 0.12);
+    color: #e2e8f0;
+    white-space: nowrap;
+}
+
+.haf-ins-badge.new { border-color: rgba(56, 189, 248, 0.5); color: #7dd3fc; background: rgba(56, 189, 248, 0.14); }
+.haf-ins-badge.good { border-color: rgba(16, 185, 129, 0.5); color: #6ee7b7; background: rgba(16, 185, 129, 0.14); }
+.haf-ins-badge.warn { border-color: rgba(251, 191, 36, 0.5); color: #fde68a; background: rgba(251, 191, 36, 0.14); }
+.haf-ins-badge.bad { border-color: rgba(239, 68, 68, 0.5); color: #fca5a5; background: rgba(239, 68, 68, 0.14); }
+.haf-ins-badge.dup { border-color: rgba(192, 132, 252, 0.5); color: #e9d5ff; background: rgba(192, 132, 252, 0.14); }
+
+.haf-ins-pagination {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 10px;
+    font-size: 0.78rem;
+    color: var(--text-muted, #9ca3af);
+}
+
+.haf-ins-code-box {
+    background: #090d14;
+    border: 1px solid var(--card-border, #242938);
+    border-radius: 8px;
+    padding: 10px 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 0.74rem;
+    color: #93c5fd;
+    overflow-x: auto;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+@media (max-width: 768px) {
+    .haf-ins-form-grid {
+        grid-template-columns: 1fr;
+    }
+    .haf-ins-kpi-grid,
+    .haf-ins-payout-grid {
+        grid-template-columns: repeat(2, minmax(0, 1fr));
+    }
+    .haf-ins-filter-field {
+        min-width: calc(50% - 6px);
+        flex: 1 1 calc(50% - 6px);
+    }
+}

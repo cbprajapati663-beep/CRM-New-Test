@@ -477,16 +477,23 @@
                 { key: 'Contacted', color: '#818cf8' },
                 { key: 'Documents Pending', color: '#f59e0b' },
                 { key: 'Login Done', color: '#a855f7' },
+                { key: 'Under Process', color: '#c084fc' },
+                { key: 'Property Verification', color: '#f472b6' },
+                { key: 'Legal Verification', color: '#fb7185' },
+                { key: 'Technical Verification', color: '#fbbf24' },
                 { key: 'Sanctioned', color: '#22d3ee' },
                 { key: 'Disbursed', color: '#10b981' },
                 { key: 'Rejected', color: '#ef4444' }
             ];
             const total = Math.max(1, scoped.length);
-            const items = stages.map(st => {
-                const count = scoped.filter(l => String(l.status || 'New').trim().toLowerCase() === st.key.toLowerCase()).length;
-                const pct = ((count / total) * 100).toFixed(0);
-                return { label: st.key, metric: count, stat: count + ' leads (' + pct + '%)', color: st.color };
-            });
+            const hlStageKeys = new Set(['Property Verification', 'Legal Verification', 'Technical Verification']);
+            const items = stages
+                .map(st => {
+                    const count = scoped.filter(l => String(l.status || 'New').trim().toLowerCase() === st.key.toLowerCase()).length;
+                    const pct = ((count / total) * 100).toFixed(0);
+                    return { label: st.key, metric: count, stat: count + ' leads (' + pct + '%)', color: st.color };
+                })
+                .filter(it => !hlStageKeys.has(it.label) || it.metric > 0);
             renderBarList(funnelWrap, items, 'Is scope mein koi leads nahi hain.');
         }
 
@@ -544,17 +551,25 @@
         const allLeads = getScopedLeads();
         const scopeSelect = document.getElementById('analyticsScopeFilter');
         const scopeMode = scopeSelect ? scopeSelect.value : 'month';
+        const prodFilter = document.getElementById('analyticsProductFilter')?.value || 'All';
         const activeMonth = state.analyticsMonth || getSelectedMonth();
-        const scoped = scopeMode === 'all' ? allLeads : allLeads.filter(l => getLeadMonth(l) === activeMonth);
+        const hlApi = window.hafHomeLoan;
+        let scoped = scopeMode === 'all' ? allLeads : allLeads.filter(l => getLeadMonth(l) === activeMonth);
+        if (prodFilter !== 'All' && hlApi && typeof hlApi.inferFinanceProduct === 'function') {
+            scoped = scoped.filter(l => hlApi.inferFinanceProduct(l) === prodFilter);
+        }
         const rows = [
-            ['Customer', 'Mobile', 'City', 'Vehicle', 'Reg No', 'Bank/NBFC', 'Dealer', 'Branch', 'Status', 'Lead Date', 'Disbursed Date', 'Requested Loan', 'Approved Amount', 'Disbursed Amount', 'Hold Pending', 'RTO Status'],
-            ...scoped.map(l => [
-                l.name || '', l.mobile || '', l.city || '', l.vehModel || '', l.vehRegNo || '',
-                l.bankNbfc || '', l.dealerName || 'Direct Customer', l.branchName || l.branch || '',
-                l.status || '', l.leadDate || '', l.disbursedDate || '',
-                parseNum(l.loanAmount), parseNum(l.approvedAmount), parseNum(l.disbursedAmount),
-                l.holdStatus === 'Hold Kept' ? parseNum(l.holdAmount) : 0, l.rtoStatus || ''
-            ])
+            ['Product', 'Customer', 'Mobile', 'City', 'Vehicle / Property', 'Reg No', 'Bank/NBFC', 'Dealer', 'Branch', 'Status', 'Lead Date', 'Disbursed Date', 'Requested Loan', 'Approved Amount', 'Disbursed Amount', 'Hold Pending', 'RTO Status'],
+            ...scoped.map(l => {
+                const prod = hlApi && typeof hlApi.inferFinanceProduct === 'function' ? hlApi.inferFinanceProduct(l) : (l.financeProduct || l.vehType || 'New Car Finance');
+                return [
+                    prod, l.name || '', l.mobile || '', l.city || '', l.vehModel || l.propertyLocation || '', l.vehRegNo || '',
+                    l.bankNbfc || '', l.dealerName || 'Direct Customer', l.branchName || l.branch || '',
+                    l.status || '', l.leadDate || '', l.disbursedDate || '',
+                    parseNum(l.loanAmount), parseNum(l.approvedAmount), parseNum(l.disbursedAmount),
+                    l.holdStatus === 'Hold Kept' ? parseNum(l.holdAmount) : 0, l.rtoStatus || ''
+                ];
+            })
         ];
         downloadCsv('heritage-analytics-' + (scopeMode === 'all' ? 'all-time' : activeMonth) + '.csv', rows);
         showToast('Analytics CSV download ho gayi.');
@@ -824,9 +839,12 @@
     }
 
     function renderTemplateText(text, lead) {
+        const isHl = lead && window.hafHomeLoan && typeof window.hafHomeLoan.isHomeLoanLead === 'function'
+            ? window.hafHomeLoan.isHomeLoanLead(lead)
+            : String((lead && (lead.financeProduct || lead.vehType)) || '').toLowerCase().includes('home');
         const replacements = {
             '{{name}}': (lead && lead.name) ? String(lead.name) : 'Customer',
-            '{{vehicle}}': (lead && lead.vehModel) ? String(lead.vehModel) : 'Vehicle',
+            '{{vehicle}}': (lead && lead.vehModel) ? String(lead.vehModel) : (isHl ? 'Home Loan' : 'Vehicle'),
             '{{loanAmount}}': lead ? formatINR(parseNum(lead.approvedAmount || lead.loanAmount)) : '₹0',
             '{{followDate}}': (lead && lead.followDate) ? String(lead.followDate) : 'TBD',
             '{{pendingDocs}}': computePendingDocsText(lead),
@@ -928,8 +946,14 @@
         setStatus('tplStatusMsg', 'ok', '✅ Template save ho gaya (is tenant ke liye).');
     };
 
+    let tplResetArmedUntil = 0;
     window.resetTemplatesToDefault = function () {
-        if (!confirm('Kya sabhi message templates ko default par reset karna hai?')) return;
+        if (Date.now() > tplResetArmedUntil) {
+            tplResetArmedUntil = Date.now() + 6000;
+            setStatus('tplStatusMsg', 'info', '⚠️ Reset confirm karne ke liye 6 seconds mein dobara Reset dabayein.');
+            return;
+        }
+        tplResetArmedUntil = 0;
         localStorage.removeItem(TEMPLATE_STORAGE_PREFIX + getTenantKey());
         window.openMessageTemplatesModal(document.getElementById('tplLeadSelect')?.value || '');
         setStatus('tplStatusMsg', 'info', 'Templates default par reset ho gaye.');
@@ -1258,7 +1282,11 @@
         if (!body) return;
         const rows = Array.from(body.querySelectorAll('tr'));
         rows.forEach(tr => {
-            if (tr.cells.length < 11) return;
+            if (tr.cells.length < 11) {
+                tr.dataset.hafHideHold = '0';
+                tr.style.display = '';
+                return;
+            }
             const holdStatus = (tr.cells[8]?.textContent || '').trim();
             const rtoStatus = (tr.cells[10]?.textContent || '').trim();
             let show = true;
@@ -1266,16 +1294,23 @@
             else if (state.disbursedFilter === 'released') show = holdStatus === 'Released';
             else if (state.disbursedFilter === 'rto_pending') show = rtoStatus !== 'Completed';
             else if (state.disbursedFilter === 'rto_completed') show = rtoStatus === 'Completed';
-            tr.style.display = show ? '' : 'none';
+            tr.dataset.hafHideHold = show ? '0' : '1';
+            const hiddenByProd = tr.dataset.hafHideProd === '1';
+            tr.style.display = (show && !hiddenByProd) ? '' : 'none';
         });
     }
 
     window.exportDisbursedCSV = function () {
         const monthEl = document.getElementById('disbursedMonthFilter');
         const monthVal = monthEl ? monthEl.value : '';
+        const prodFilter = document.getElementById('disbursedProductFilter')?.value || 'All';
+        const hlApi = window.hafHomeLoan;
         let list = getScopedLeads().filter(l => String(l.status || '').trim().toLowerCase() === 'disbursed');
         if (monthVal) {
             list = list.filter(l => String(l.disbursedDate || '').startsWith(monthVal) || (!l.disbursedDate && getLeadMonth(l) === monthVal));
+        }
+        if (prodFilter !== 'All' && hlApi && typeof hlApi.inferFinanceProduct === 'function') {
+            list = list.filter(l => hlApi.inferFinanceProduct(l) === prodFilter);
         }
         if (state.disbursedFilter === 'hold_kept') list = list.filter(l => l.holdStatus === 'Hold Kept');
         else if (state.disbursedFilter === 'released') list = list.filter(l => l.holdStatus === 'Released');
@@ -1283,13 +1318,16 @@
         else if (state.disbursedFilter === 'rto_completed') list = list.filter(l => l.rtoStatus === 'Completed');
 
         const rows = [
-            ['Customer', 'City', 'Vehicle', 'Bank/NBFC', 'Disbursed Date', 'Approved Amt', 'Disbursed Amt', 'Hold Amt', 'Hold Reason', 'Hold Remarks', 'Hold Status', 'RTO Charges', 'RTO Status'],
-            ...list.map(l => [
-                l.name || '', l.city || '', l.vehModel || '', l.bankNbfc || '', l.disbursedDate || '',
-                parseNum(l.approvedAmount || l.loanAmount), parseNum(l.disbursedAmount || l.loanAmount),
-                parseNum(l.holdAmount), l.holdReason || '', l.holdRemarks || '', l.holdStatus || 'None',
-                parseNum(l.rtoCharges), l.rtoStatus || 'Pending'
-            ])
+            ['Product', 'Customer', 'City', 'Vehicle / Property', 'Bank/NBFC', 'Disbursed Date', 'Approved Amt', 'Disbursed Amt', 'Hold Amt', 'Hold Reason', 'Hold Remarks', 'Hold Status', 'RTO Charges', 'RTO Status'],
+            ...list.map(l => {
+                const prod = hlApi && typeof hlApi.inferFinanceProduct === 'function' ? hlApi.inferFinanceProduct(l) : (l.financeProduct || l.vehType || 'New Car Finance');
+                return [
+                    prod, l.name || '', l.city || '', l.vehModel || l.propertyLocation || '', l.bankNbfc || '', l.disbursedDate || '',
+                    parseNum(l.approvedAmount || l.loanAmount), parseNum(l.disbursedAmount || l.loanAmount),
+                    parseNum(l.holdAmount), l.holdReason || '', l.holdRemarks || '', l.holdStatus || 'None',
+                    parseNum(l.rtoCharges), l.rtoStatus || 'Pending'
+                ];
+            })
         ];
         downloadCsv('heritage-disbursed-clearance-' + (monthVal || 'all') + '.csv', rows);
         showToast('Disbursed Hub CSV download ho gayi.');
@@ -1333,7 +1371,7 @@
             ...list.map(l => [
                 (l.dealerName || 'Direct Customer').trim(), l.name || '', l.mobile || '', l.vehModel || '',
                 l.status || '', parseNum(l.approvedAmount || l.loanAmount),
-                l.status === 'Disbursed' ? parseNum(l.disbursedAmount || l.loanAmount) : 0,
+                String(l.status || '').trim().toLowerCase() === 'disbursed' ? parseNum(l.disbursedAmount || l.loanAmount) : 0,
                 parseNum(l.dealerCut)
             ])
         ];
@@ -1354,18 +1392,31 @@
 
     window.exportPayoutsCSV = function () {
         const monthVal = document.getElementById('payoutMonthFilter')?.value || '';
+        const prodFilter = document.getElementById('payoutProductFilter')?.value || 'All';
+        const hlApi = window.hafHomeLoan;
         let list = getScopedLeads().filter(l => String(l.status || '').trim().toLowerCase() === 'disbursed');
         if (monthVal) list = list.filter(l => String(l.disbursedDate || '').startsWith(monthVal));
+        if (prodFilter !== 'All' && hlApi && typeof hlApi.inferFinanceProduct === 'function') {
+            list = list.filter(l => hlApi.inferFinanceProduct(l) === prodFilter);
+        }
         const rows = [
-            ['Customer', 'Financier', 'Dealer/Partner', 'Disbursed Date', 'Approved Base', 'Comm Rate %', 'Gross Payout', 'Dealer Cut', 'Net Earning', 'Payout Status'],
+            ['Product', 'Customer', 'Financier', 'Dealer/Partner', 'Disbursed Date', 'Base Amount', 'Comm Rate %', 'Flat Comm', 'Gross Payout', 'Dealer/DSA Share', 'Employee Share', 'Other Deductions', 'Net Earning', 'Paid Amount', 'Pending Payout', 'Payout Status'],
             ...list.map(l => {
+                const isHl = hlApi && typeof hlApi.isHomeLoanLead === 'function' ? hlApi.isHomeLoanLead(l) : false;
+                const prod = hlApi && typeof hlApi.inferFinanceProduct === 'function' ? hlApi.inferFinanceProduct(l) : (l.financeProduct || l.vehType || 'New Car Finance');
+                if (isHl && typeof hlApi.calculateHomeLoanPayout === 'function') {
+                    const p = hlApi.calculateHomeLoanPayout(l);
+                    return [prod, l.name || '', l.bankNbfc || '', l.dealerName || 'Direct', l.disbursedDate || '', p.baseDisbursedAmount, p.commissionPct, p.commissionPerDisbursement, p.grossCommission, p.dealerDsaShare, p.employeeShare, p.otherDeductions, p.netHeritageCommission, p.paidAmount, p.pendingPayout, l.payoutStatus || 'Pending'];
+                }
                 const base = parseNum(l.approvedAmount || l.loanAmount);
-                const rate = Number(l.commRate || 1.5);
+                const rate = l.commRate !== undefined && l.commRate !== '' ? parseNum(l.commRate) : 1.5;
                 const gross = Math.round((base * rate) / 100);
                 const cutRaw = parseNum(l.dealerCutRaw !== undefined ? l.dealerCutRaw : l.dealerCut);
                 const cut = l.dealerCutType === 'percent' ? Math.round((base * cutRaw) / 100) : cutRaw;
                 const net = Math.max(0, gross - cut);
-                return [l.name || '', l.bankNbfc || '', l.dealerName || 'Direct', l.disbursedDate || '', base, rate, gross, cut, net, l.payoutStatus || 'Pending'];
+                const pStatus = String(l.payoutStatus || 'Pending');
+                const paid = (pStatus === 'Received' || pStatus === 'Cleared') ? net : 0;
+                return [prod, l.name || '', l.bankNbfc || '', l.dealerName || 'Direct', l.disbursedDate || '', base, rate, 0, gross, cut, 0, 0, net, paid, Math.max(0, net - paid), pStatus];
             })
         ];
         downloadCsv('heritage-dsa-payouts-' + (monthVal || 'all') + '.csv', rows);

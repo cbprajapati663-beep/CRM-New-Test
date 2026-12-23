@@ -738,13 +738,26 @@
                     return;
                 }
                 if (authResp.status === 401 || authResp.status === 403 || authResp.status === 429) {
-                    throw new Error(authData.code || 'INVALID_CREDENTIALS');
+                    const code = authResp.status === 429
+                        ? 'RATE_LIMITED'
+                        : (authData.code || 'INVALID_CREDENTIALS');
+                    if (loginError) {
+                        if (code === 'RATE_LIMITED') {
+                            loginError.textContent = authData.error || 'Too many login attempts. Please wait and try again.';
+                        } else if (code === 'ACCOUNT_DISABLED') {
+                            loginError.textContent = authData.error || 'This staff account is inactive or deleted.';
+                        } else if (code === 'TENANT_SUSPENDED') {
+                            loginError.textContent = authData.error || 'This workspace is suspended. Please contact administrator.';
+                        } else if (code === 'TENANT_NOT_FOUND') {
+                            loginError.textContent = authData.error || 'Staff workspace was not found.';
+                        } else {
+                            loginError.textContent = authData.error || 'Invalid Login ID or password.';
+                        }
+                        loginError.style.display = 'block';
+                    }
+                    return;
                 }
             } catch (serverErr) {
-                const code = serverErr && serverErr.message;
-                if (['INVALID_CREDENTIALS', 'ACCOUNT_DISABLED', 'TENANT_SUSPENDED', 'TENANT_NOT_FOUND'].includes(code)) {
-                    throw serverErr;
-                }
                 console.warn('Render server auth unavailable; falling back to legacy Firestore verification:', serverErr && serverErr.message);
             }
 
@@ -871,12 +884,23 @@
 
             finishLogin(matchedStaff);
         } catch (error) {
-            console.error('Login error:', error);
+            const code = error && error.message;
+            const isExpectedAuthRejection = [
+                'INVALID_CREDENTIALS',
+                'ACCOUNT_DISABLED',
+                'TENANT_SUSPENDED',
+                'TENANT_NOT_FOUND',
+                'RATE_LIMITED'
+            ].includes(code);
+            if (!isExpectedAuthRejection) {
+                console.error('Login error:', error);
+            }
 
             if (loginError) {
-                const code = error && error.message;
                 if (code === 'INVALID_CREDENTIALS') {
                     loginError.textContent = 'Invalid Login ID or password.';
+                } else if (code === 'RATE_LIMITED') {
+                    loginError.textContent = 'Too many login attempts. Please wait and try again.';
                 } else if (code === 'ACCOUNT_DISABLED') {
                     loginError.textContent = 'This staff account is inactive or deleted.';
                 } else if (code === 'TENANT_SUSPENDED') {

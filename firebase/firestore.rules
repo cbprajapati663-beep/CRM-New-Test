@@ -136,6 +136,97 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // HOME LOAN collections — strictly tenant-isolated and role-gated
+    match /homeLoanCases/{caseId} {
+      allow read: if isTenantMember(resource.data.tenantId) || isTenantMember(resource.data.tenantSlug);
+      allow create: if canManageTenantData(request.resource.data.tenantId) &&
+        request.resource.data.product == 'HOME LOAN';
+      allow update: if isTenantMember(resource.data.tenantId) &&
+        request.resource.data.tenantId == resource.data.tenantId &&
+        canManageTenantData(resource.data.tenantId);
+      allow delete: if isTenantAdmin(resource.data.tenantId) || (role() == 'tenant_owner' && matchesTenant(resource.data.tenantId));
+
+      match /statusHistory/{entryId} {
+        allow read: if isTenantMember(get(/databases/$(database)/documents/homeLoanCases/$(caseId)).data.tenantId);
+        allow create: if canManageTenantData(get(/databases/$(database)/documents/homeLoanCases/$(caseId)).data.tenantId);
+        allow update, delete: if false; // Immutable audit trail
+      }
+    }
+
+    match /homeLoanCommissions/{commId} {
+      allow read: if isSuperAdmin() || (
+        isTenantMember(resource.data.tenantId) &&
+        role() in ['tenant_owner', 'tenant_admin']
+      );
+      allow create, update: if isSuperAdmin() || (
+        role() in ['tenant_owner', 'tenant_admin'] &&
+        matchesTenant(request.resource.data.tenantId)
+      );
+      allow delete: if isSuperAdmin() || isTenantAdmin(resource.data.tenantId) || (
+        role() == 'tenant_owner' && matchesTenant(resource.data.tenantId)
+      );
+    }
+
+    // INSURANCE module collections — logically separate from finance leads, strictly tenant-isolated
+    match /insuranceLeads/{leadId} {
+      allow read: if isTenantMember(resource.data.tenantId) || isTenantMember(resource.data.tenantSlug);
+      allow create: if canManageTenantData(request.resource.data.tenantId) &&
+        request.resource.data.module == 'insurance';
+      allow update: if isTenantMember(resource.data.tenantId) &&
+        request.resource.data.tenantId == resource.data.tenantId &&
+        canManageTenantData(resource.data.tenantId);
+      allow delete: if isTenantAdmin(resource.data.tenantId) || (
+        role() == 'tenant_owner' && matchesTenant(resource.data.tenantId)
+      );
+
+      match /enquiryHistory/{entryId} {
+        allow read: if isTenantMember(get(/databases/$(database)/documents/insuranceLeads/$(leadId)).data.tenantId);
+        allow create: if canManageTenantData(get(/databases/$(database)/documents/insuranceLeads/$(leadId)).data.tenantId);
+        allow update, delete: if false; // Immutable duplicate/website enquiry audit log
+      }
+    }
+
+    match /insurancePolicies/{policyId} {
+      allow read: if isTenantMember(resource.data.tenantId) || isTenantMember(resource.data.tenantSlug);
+      allow create: if canManageTenantData(request.resource.data.tenantId) &&
+        request.resource.data.module == 'insurance';
+      allow update: if isTenantMember(resource.data.tenantId) &&
+        request.resource.data.tenantId == resource.data.tenantId &&
+        canManageTenantData(resource.data.tenantId);
+      allow delete: if isTenantAdmin(resource.data.tenantId) || (
+        role() == 'tenant_owner' && matchesTenant(resource.data.tenantId)
+      );
+    }
+
+    match /insuranceCommissionRules/{ruleId} {
+      allow read: if isSuperAdmin() || (
+        isTenantMember(resource.data.tenantId) &&
+        role() in ['tenant_owner', 'tenant_admin']
+      );
+      allow create, update: if isSuperAdmin() || (
+        role() in ['tenant_owner', 'tenant_admin'] &&
+        matchesTenant(request.resource.data.tenantId)
+      );
+      allow delete: if isSuperAdmin() || isTenantAdmin(resource.data.tenantId) || (
+        role() == 'tenant_owner' && matchesTenant(resource.data.tenantId)
+      );
+    }
+
+    match /insuranceProducts/{productId} {
+      allow read: if isTenantMember(resource.data.tenantId) || isTenantMember(resource.data.tenantSlug);
+      allow create, update: if isSuperAdmin() || (
+        role() in ['tenant_owner', 'tenant_admin'] &&
+        matchesTenant(request.resource.data.tenantId)
+      );
+      allow delete: if isSuperAdmin() || isTenantAdmin(resource.data.tenantId) || (
+        role() == 'tenant_owner' && matchesTenant(resource.data.tenantId)
+      );
+    }
+
+    match /insuranceWebhookQueue/{eventId} {
+      allow read, write: if false; // Server-only webhook retry & idempotency store
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

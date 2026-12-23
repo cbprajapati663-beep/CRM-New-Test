@@ -15,6 +15,49 @@ const {
   triggerSmbAppSync,
   toFirestoreFields
 } = require('./server/whatsapp-coexistence');
+const {
+  HOME_LOAN_PRODUCT,
+  FINANCE_PRODUCTS,
+  EMPLOYMENT_TYPES,
+  PROPERTY_STATUSES,
+  LOAN_PURPOSES,
+  HOME_LOAN_STATUSES,
+  PAYOUT_STATUSES,
+  HOME_LOAN_DOCUMENT_CATALOG,
+  getRequiredHomeLoanDocuments,
+  calculateHomeLoanCommission,
+  normalizeHomeLoanLead,
+  applyHomeLoanStatusTransition,
+  canAccessHomeLoanRecord,
+  canManageHomeLoanCommissions,
+  buildHomeLoanDashboardSummary,
+  buildHomeLoanWhatsAppMessage,
+  buildHomeLoanWhatsAppUrl
+} = require('./server/home-loan');
+const {
+  DEFAULT_INSURANCE_PRODUCTS,
+  INSURANCE_LEAD_STATUSES,
+  INSURANCE_LEAD_SOURCES,
+  POLICY_PAYMENT_STATUSES,
+  POLICY_STATUSES,
+  PAYOUT_STATUSES: INSURANCE_PAYOUT_STATUSES,
+  INSURANCE_DYNAMIC_FIELD_SCHEMA,
+  classifyWebsiteEnquiry,
+  normalizeInsuranceLead,
+  findDuplicateInsuranceLead,
+  mergeDuplicateEnquiry,
+  computePolicyStatus,
+  calculateInsuranceCommission,
+  normalizeInsurancePolicy,
+  findDuplicatePolicy,
+  buildInsuranceDashboardSummary,
+  buildInsurancePayoutSummary,
+  buildInsuranceReportRows,
+  canAccessInsuranceRecord,
+  canManageInsuranceCommissions,
+  canDeleteInsuranceRecord,
+  generateId: generateInsuranceId
+} = require('./server/insurance');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -24,13 +67,13 @@ const ROOT = __dirname;
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
 
-// Mount Meta WhatsApp webhook with raw body bytes BEFORE global express.json()
-// so X-Hub-Signature-256 HMAC verification runs against exact unmodified payload bytes
+// Mount Meta WhatsApp webhook (legacy Cloud API + Business App Coexistence) BEFORE global express.json()
+// so X-Hub-Signature-256 HMAC verification runs once against exact unmodified raw request bytes
 // and large coexistence history sync chunks bypass the 64kb CRM JSON limit.
 app.get('/api/webhooks/whatsapp', (req, res) => {
   res.setHeader('Cache-Control', 'no-store');
-  const cfg = getMetaCoexistenceConfig();
-  const check = verifyMetaWebhookChallenge(req.query, cfg.verifyToken);
+  const expectedToken = getWhatsAppWebhookVerifyToken();
+  const check = verifyMetaWebhookChallenge(req.query, expectedToken);
   if (!check.ok) {
     return res.status(check.status).json({ error: check.error });
   }
@@ -41,32 +84,88 @@ app.post(
   '/api/webhooks/whatsapp',
   express.raw({ type: 'application/json', limit: '10mb' }),
   async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
     if (isRateLimited(req, 'wa-meta-webhook', 240, 10 * 60 * 1000)) {
       return res.status(429).json({ error: 'Too many webhook requests.' });
     }
-    const cfg = getMetaCoexistenceConfig();
-    if (!cfg.appSecret) {
-      return res.status(503).json({
-        error: 'Meta webhook signature verification requires META_APP_SECRET on the server.'
-      });
+    const appSecret = getMetaAppSecret();
+    if (!appSecret) {
+      return res.status(503).json({ error: 'META_APP_SECRET is not configured on the CRM API.' });
     }
+
     const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
-    const sigHeader = req.headers['x-hub-signature-256'];
-    if (!verifyMetaWebhookSignature(rawBody, sigHeader, cfg.appSecret)) {
-      return res.status(401).json({ error: 'Invalid X-Hub-Signature-256 webhook signature.' });
+    req.rawBody = rawBody;
+    const signatureHeader = req.headers['x-hub-signature-256'];
+    if (!verifyMetaWebhookSignature(rawBody, signatureHeader, appSecret)) {
+      return res.status(401).json({ error: 'Invalid Meta webhook signature.' });
     }
-    let payload;
+
+    let body;
     try {
-      payload = JSON.parse(rawBody.toString('utf8'));
+      body = JSON.parse(rawBody.toString('utf8'));
     } catch {
       return res.status(400).json({ error: 'Malformed JSON webhook body.' });
     }
+    req.body = body;
+
+    if (!body || body.object !== 'whatsapp_business_account') {
+      return res.status(404).json({ error: 'Unsupported webhook object.' });
+    }
+
+    const hasFirestore = Boolean(getFirebaseServiceAccount());
+    let saved = 0;
+    let duplicates = 0;
     try {
-      const summary = await processCoexistenceWebhook(payload);
-      return res.status(200).json({ ok: true, ...summary });
-    } catch (err) {
-      console.error('WhatsApp webhook processing error:', err && err.message ? err.message : err);
-      return res.status(500).json({ error: 'Webhook processing error.' });
+      // 1. Preserve legacy WhatsApp webhook persistence (messages & statuses -> whatsappWebhookEvents).
+      if (hasFirestore) {
+        for (const entry of (Array.isArray(body.entry) ? body.entry : [])) {
+          for (const change of (Array.isArray(entry?.changes) ? entry.changes : [])) {
+            const value = change?.value || {};
+            const phoneNumberId = String(value?.metadata?.phone_number_id || '');
+            for (const message of (Array.isArray(value.messages) ? value.messages : [])) {
+              const event = {
+                eventType: 'message',
+                phoneNumberId,
+                messageId: String(message?.id || ''),
+                from: String(message?.from || ''),
+                status: '',
+                messageType: String(message?.type || ''),
+                text: String(message?.text?.body || message?.button?.text || message?.interactive?.button_reply?.title || ''),
+                timestamp: String(message?.timestamp || ''),
+                payload: message
+              };
+              const result = await persistWhatsAppWebhookEvent(event);
+              if (result.duplicate) duplicates++; else saved++;
+            }
+            for (const status of (Array.isArray(value.statuses) ? value.statuses : [])) {
+              const event = {
+                eventType: 'status',
+                phoneNumberId,
+                messageId: String(status?.id || ''),
+                from: String(status?.recipient_id || ''),
+                status: String(status?.status || ''),
+                messageType: '',
+                text: '',
+                timestamp: String(status?.timestamp || ''),
+                payload: status
+              };
+              const result = await persistWhatsAppWebhookEvent(event);
+              if (result.duplicate) duplicates++; else saved++;
+            }
+          }
+        }
+      }
+
+      // 2. Run Coexistence processor (messages, smb_message_echoes, history, smb_app_state_sync, account_update).
+      // Skip duplicate writes of status events to whatsappWebhookEvents because step 1 already persisted them.
+      const coexistence = await processCoexistenceWebhook(body, {
+        skipLegacyStatusEventWrite: hasFirestore
+      });
+
+      return res.status(200).json({ ok: true, saved, duplicates, ...coexistence });
+    } catch (error) {
+      console.error('WhatsApp webhook persistence error:', error?.message || error);
+      return res.status(500).json({ error: 'WhatsApp webhook event could not be stored. Meta may retry delivery.' });
     }
   }
 );
@@ -564,7 +663,8 @@ async function resolveTenantWhatsAppCredentials(tenantId) {
   }
 }
 
-async function processCoexistenceWebhook(payload) {
+async function processCoexistenceWebhook(payload, options = {}) {
+  const skipLegacyStatusEventWrite = Boolean(options.skipLegacyStatusEventWrite);
   const normalized = normalizeCoexistenceWebhookPayload(payload);
   const hasFirestore = Boolean(getFirebaseServiceAccount());
   let storedMessages = 0;
@@ -614,35 +714,39 @@ async function processCoexistenceWebhook(payload) {
     storedMessages++;
   }
 
-  for (const st of normalized.statuses) {
-    const mapping = hasFirestore ? await lookupTenant(st.phoneNumberId, st.wabaId) : null;
-    if (hasFirestore && !mapping) {
-      unmappedEvents++;
-      continue;
-    }
-    const claimed = await claimIdempotencyKey(st.idempotencyKey, {
-      sourceField: 'statuses',
-      phoneNumberId: st.phoneNumberId
-    });
-    if (!claimed) {
-      duplicatesSkipped++;
-      continue;
-    }
-    if (hasFirestore && mapping) {
-      await firestoreUpsertDoc('whatsappWebhookEvents', st.idempotencyKey, {
-        tenantId: mapping.tenantId,
-        tenantSlug: mapping.tenantSlug,
-        eventKind: 'status',
-        phoneNumberId: st.phoneNumberId,
-        wabaId: st.wabaId,
-        messageId: st.messageId,
-        status: st.status,
-        recipientId: st.recipientId,
-        timestampIso: st.timestampIso,
-        ingestedAt: new Date().toISOString()
+  // Skip writing status events into whatsappWebhookEvents when legacy persistWhatsAppWebhookEvent()
+  // already persisted them for this request (prevents duplicate event storage).
+  if (!skipLegacyStatusEventWrite) {
+    for (const st of normalized.statuses) {
+      const mapping = hasFirestore ? await lookupTenant(st.phoneNumberId, st.wabaId) : null;
+      if (hasFirestore && !mapping) {
+        unmappedEvents++;
+        continue;
+      }
+      const claimed = await claimIdempotencyKey(st.idempotencyKey, {
+        sourceField: 'statuses',
+        phoneNumberId: st.phoneNumberId
       });
+      if (!claimed) {
+        duplicatesSkipped++;
+        continue;
+      }
+      if (hasFirestore && mapping) {
+        await firestoreUpsertDoc('whatsappWebhookEvents', st.idempotencyKey, {
+          tenantId: mapping.tenantId,
+          tenantSlug: mapping.tenantSlug,
+          eventKind: 'status',
+          phoneNumberId: st.phoneNumberId,
+          wabaId: st.wabaId,
+          messageId: st.messageId,
+          status: st.status,
+          recipientId: st.recipientId,
+          timestampIso: st.timestampIso,
+          ingestedAt: new Date().toISOString()
+        });
+      }
+      storedStatuses++;
     }
-    storedStatuses++;
   }
 
   for (const contact of normalized.contacts) {
@@ -858,7 +962,7 @@ app.use('/api', (req, res, next) => {
     }
     res.setHeader('Access-Control-Allow-Origin', check.origin);
     res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,PATCH,DELETE,OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Webhook-Signature, X-Cron-Secret');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, X-Webhook-Signature, X-Cron-Secret, X-Insurance-Webhook-Secret, X-Idempotency-Key');
     res.setHeader('Access-Control-Max-Age', '86400');
   }
   if (req.method === 'OPTIONS') {
@@ -898,6 +1002,55 @@ function getWhatsAppConfig() {
 
 function getWebhookSecret() {
   return String(process.env.LENDER_WEBHOOK_SECRET || '').trim();
+}
+
+function getMetaAppSecret() {
+  return String(process.env.META_APP_SECRET || '').trim();
+}
+
+function getWhatsAppWebhookVerifyToken() {
+  return String(process.env.META_WEBHOOK_VERIFY_TOKEN || process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
+}
+
+async function persistWhatsAppWebhookEvent(event) {
+  const baseUrl = getFirestoreBaseUrl();
+  const accessToken = await getGoogleAccessToken();
+  if (!baseUrl || !accessToken) {
+    throw new Error('Firebase service account is not configured for WhatsApp webhook persistence.');
+  }
+
+  const documentId = crypto.createHash('sha256')
+    .update([event.eventType, event.phoneNumberId, event.messageId, event.status, event.timestamp].join(':'))
+    .digest('hex')
+    .slice(0, 40);
+  const fields = {
+    eventType: { stringValue: String(event.eventType || '') },
+    phoneNumberId: { stringValue: String(event.phoneNumberId || '') },
+    messageId: { stringValue: String(event.messageId || '') },
+    from: { stringValue: String(event.from || '') },
+    status: { stringValue: String(event.status || '') },
+    messageType: { stringValue: String(event.messageType || '') },
+    text: { stringValue: String(event.text || '').slice(0, 4000) },
+    eventTimestamp: { stringValue: String(event.timestamp || '') },
+    receivedAt: { timestampValue: new Date().toISOString() },
+    payloadJson: { stringValue: JSON.stringify(event.payload || {}).slice(0, 60000) }
+  };
+
+  const url = `${baseUrl}/whatsappWebhookEvents?documentId=${encodeURIComponent(documentId)}`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ fields })
+  });
+  if (response.status === 409) return { duplicate: true, documentId };
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data?.error?.message || `Firestore webhook write failed (${response.status}).`);
+  }
+  return { duplicate: false, documentId };
 }
 
 function getCronSecret() {
@@ -1019,7 +1172,7 @@ app.get('/api/auth/session', requireAnyAuthenticatedSession, (req, res) => {
 
 app.post('/api/auth/login', async (req, res) => {
   if (isRateLimited(req, 'user-login', 20, 10 * 60 * 1000)) {
-    return res.status(429).json({ error: 'Too many login attempts. Please wait and try again.' });
+    return res.status(429).json({ error: 'Too many login attempts. Please wait and try again.', code: 'RATE_LIMITED' });
   }
   if (!getFirebaseServiceAccount()) {
     return res.status(503).json({
@@ -1225,6 +1378,7 @@ app.get('/api/integrations/status', (_req, res) => {
     metaOauthConfigured: metaCfg.oauthConfigured,
     metaTokenEncryptionConfigured: metaCfg.tokenEncryptionConfigured,
     webhookSecretConfigured: Boolean(getWebhookSecret()),
+    insuranceWebhookSecretConfigured: Boolean(getInsuranceWebhookSecret()),
     cronSecretConfigured: Boolean(getCronSecret()),
     cibilLiveApiConfigured: Boolean(String(process.env.CIBIL_API_KEY || '').trim()),
     adminConfigured: Boolean(getEnvAdminPassword() || claimedAdminRecord),
@@ -1717,7 +1871,7 @@ app.post('/api/automation/daily-digest', requireAdminOrCron, async (req, res) =>
   let whatsappStatus = 'skipped';
   if (sendWhatsApp && recipientPhone) {
     try {
-      await sendMetaWhatsAppText(recipientPhone, digestText);
+      await sendMetaWhatsAppText(recipientPhone, digestText, req.authSession?.tenantId || '');
       whatsappStatus = 'sent';
     } catch (err) {
       whatsappStatus = 'failed: ' + err.message;
@@ -1865,6 +2019,746 @@ app.post('/api/cibil/eligibility-check', (req, res) => {
     ltvPct: ltvPct !== null ? Number(ltvPct.toFixed(1)) : null,
     notes
   });
+});
+
+// --- HOME LOAN Product APIs (Tenant-Isolated, Safe Preview Fallback, Zero Secrets) ---
+app.get('/api/home-loan/config', (_req, res) => {
+  res.json({
+    ok: true,
+    product: HOME_LOAN_PRODUCT,
+    products: FINANCE_PRODUCTS,
+    employmentTypes: EMPLOYMENT_TYPES,
+    propertyStatuses: PROPERTY_STATUSES,
+    loanPurposes: LOAN_PURPOSES,
+    statuses: HOME_LOAN_STATUSES,
+    payoutStatuses: PAYOUT_STATUSES,
+    documentCatalog: HOME_LOAN_DOCUMENT_CATALOG,
+    customerEligibleStatuses: ['Sanctioned', 'Disbursed']
+  });
+});
+
+app.get('/api/home-loan/checklist', (req, res) => {
+  const employmentType = String(req.query?.employmentType || 'Salaried').trim();
+  const loanPurpose = String(req.query?.loanPurpose || 'Purchase').trim();
+  res.json({
+    ok: true,
+    employmentType,
+    loanPurpose,
+    documents: getRequiredHomeLoanDocuments(employmentType, loanPurpose)
+  });
+});
+
+app.post('/api/home-loan/commission/calculate', (req, res) => {
+  const result = calculateHomeLoanCommission(req.body || {});
+  res.json({ ok: true, commission: result });
+});
+
+app.get('/api/home-loan/cases', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (!getFirebaseServiceAccount()) {
+    return res.json({ ok: true, serverStorageReady: false, cases: [] });
+  }
+  try {
+    const targetTenantId = s.role === 'superadmin'
+      ? String(req.query?.tenantId || '').trim().toLowerCase()
+      : s.tenantId;
+    const rows = targetTenantId
+      ? await firestoreRunSingleFieldQuery('homeLoanCases', 'tenantSlug', toTenantSlugServer(targetTenantId), 250)
+      : [];
+    const statusFilter = String(req.query?.status || '').trim();
+    const monthFilter = String(req.query?.month || '').trim();
+    const yearFilter = String(req.query?.year || '').trim();
+    const includeDeleted = String(req.query?.includeDeleted || '').toLowerCase() === 'true';
+    const visible = rows.filter((r) => {
+      if (!canAccessHomeLoanRecord(s, r)) return false;
+      if (!includeDeleted && r.deleted === true) return false;
+      if (statusFilter && statusFilter !== 'All' && r.status !== statusFilter) return false;
+      const refDate = String(r.disbursementDate || r.applicationDate || r.reportingMonth || '');
+      if (/^\d{4}-\d{2}$/.test(monthFilter) && !refDate.startsWith(monthFilter)) return false;
+      if (/^\d{4}$/.test(yearFilter) && !refDate.startsWith(yearFilter)) return false;
+      return true;
+    });
+    visible.sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+    return res.json({ ok: true, serverStorageReady: true, cases: visible });
+  } catch (err) {
+    console.error('Home Loan cases list error:', err && err.message ? err.message : err);
+    return res.status(502).json({ error: 'Unable to load HOME LOAN cases.' });
+  }
+});
+
+app.post('/api/home-loan/cases', requireAnyAuthenticatedSession, async (req, res) => {
+  if (isRateLimited(req, 'hl-create', 40, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many requests. Please wait.' });
+  }
+  const s = req.authSession;
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'Server storage requires FIREBASE_SERVICE_ACCOUNT_JSON on Render.', serverStorageReady: false });
+  }
+  try {
+    const tenantId = s.role === 'superadmin'
+      ? String(req.body?.tenantId || 'heritage auto finance').trim().toLowerCase()
+      : s.tenantId;
+    const record = normalizeHomeLoanLead(req.body || {}, {
+      tenantId,
+      role: s.role,
+      staffId: s.staffId || ''
+    });
+    if (!canManageHomeLoanCommissions(s)) {
+      // Staff cannot override payout settlement amounts during lead creation
+      record.commission = calculateHomeLoanCommission({
+        bankNbfc: record.bankNbfc,
+        disbursedAmount: record.disbursedAmount || record.loanAmountApproved,
+        commissionPct: 0,
+        commissionPerDisbursement: 0,
+        dealerDsaShare: 0,
+        employeeShare: 0,
+        otherDeductions: 0,
+        payoutStatus: 'Pending'
+      });
+    }
+    const caseId = sanitizeDocId(`${record.tenantSlug}_${record.applicationNumber}`);
+    await firestoreUpsertDoc('homeLoanCases', caseId, record);
+    const whatsappMessage = buildHomeLoanWhatsAppMessage(record, 'enquiry', s.agencyName || 'Heritage Auto Finance');
+    return res.status(201).json({
+      ok: true,
+      caseId,
+      record: { docId: caseId, ...record },
+      whatsappUrl: buildHomeLoanWhatsAppUrl(record.mobile, whatsappMessage)
+    });
+  } catch (err) {
+    return res.status(err.status || 502).json({ error: err.message || 'Unable to save HOME LOAN case.' });
+  }
+});
+
+app.put('/api/home-loan/cases/:caseId', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'Server storage requires FIREBASE_SERVICE_ACCOUNT_JSON on Render.', serverStorageReady: false });
+  }
+  const caseId = sanitizeDocId(req.params.caseId);
+  try {
+    const existing = await firestoreGetDoc(`homeLoanCases/${encodeURIComponent(caseId)}`);
+    if (!existing) return res.status(404).json({ error: 'HOME LOAN case not found.' });
+    if (!canAccessHomeLoanRecord(s, existing)) {
+      return res.status(403).json({ error: 'Access denied for this HOME LOAN case.' });
+    }
+    const body = req.body || {};
+    const mergedBase = normalizeHomeLoanLead(
+      { ...existing, ...body, applicationNumber: existing.applicationNumber, tenantId: existing.tenantId },
+      { tenantId: existing.tenantId, role: s.role, staffId: s.staffId || '' }
+    );
+    mergedBase.createdAt = existing.createdAt || mergedBase.createdAt;
+    mergedBase.statusHistory = Array.isArray(existing.statusHistory) ? existing.statusHistory : mergedBase.statusHistory;
+    if (!canManageHomeLoanCommissions(s)) {
+      mergedBase.commission = existing.commission || mergedBase.commission;
+    }
+    const finalRecord = body.status && body.status !== existing.status
+      ? applyHomeLoanStatusTransition(
+          { ...mergedBase, status: existing.status, customerConvertedAt: existing.customerConvertedAt },
+          body.status,
+          { role: s.role, staffId: s.staffId || s.tenantId },
+          body.statusRemarks || body.remarks || '',
+          {
+            loginDate: body.loginDate,
+            sanctionDate: body.sanctionDate,
+            disbursementDate: body.disbursementDate
+          }
+        )
+      : mergedBase;
+    await firestoreUpsertDoc('homeLoanCases', caseId, finalRecord);
+    if (canManageHomeLoanCommissions(s) && body.commission) {
+      await firestoreUpsertDoc('homeLoanCommissions', caseId, {
+        caseId,
+        applicationNumber: finalRecord.applicationNumber,
+        tenantId: finalRecord.tenantId,
+        tenantSlug: finalRecord.tenantSlug,
+        ...finalRecord.commission,
+        updatedAt: finalRecord.updatedAt
+      });
+    }
+    return res.json({ ok: true, caseId, record: { docId: caseId, ...finalRecord } });
+  } catch (err) {
+    return res.status(err.status || 502).json({ error: err.message || 'Unable to update HOME LOAN case.' });
+  }
+});
+
+app.delete('/api/home-loan/cases/:caseId', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (!canManageHomeLoanCommissions(s)) {
+    return res.status(403).json({ error: 'Only Super Admin, Tenant Owner, or Tenant Admin can delete HOME LOAN cases.' });
+  }
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'Server storage requires FIREBASE_SERVICE_ACCOUNT_JSON on Render.', serverStorageReady: false });
+  }
+  const caseId = sanitizeDocId(req.params.caseId);
+  try {
+    const existing = await firestoreGetDoc(`homeLoanCases/${encodeURIComponent(caseId)}`);
+    if (!existing) return res.status(404).json({ error: 'HOME LOAN case not found.' });
+    if (!canAccessHomeLoanRecord(s, existing)) {
+      return res.status(403).json({ error: 'Cross-tenant delete denied.' });
+    }
+    await firestorePatchFields(`homeLoanCases/${encodeURIComponent(caseId)}`, toFirestoreFields({
+      status: 'Cancelled',
+      deleted: true,
+      updatedAt: new Date().toISOString()
+    }));
+    return res.json({ ok: true, caseId, cancelled: true });
+  } catch (err) {
+    return res.status(502).json({ error: err.message || 'Unable to cancel HOME LOAN case.' });
+  }
+});
+
+app.get('/api/home-loan/summary', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (!getFirebaseServiceAccount()) {
+    return res.json({
+      ok: true,
+      serverStorageReady: false,
+      summary: buildHomeLoanDashboardSummary([], [], {
+        month: req.query?.month,
+        year: req.query?.year,
+        product: req.query?.product
+      })
+    });
+  }
+  try {
+    const targetTenantId = s.role === 'superadmin'
+      ? String(req.query?.tenantId || '').trim().toLowerCase()
+      : s.tenantId;
+    const slug = targetTenantId ? toTenantSlugServer(targetTenantId) : '';
+    const cases = slug ? await firestoreRunSingleFieldQuery('homeLoanCases', 'tenantSlug', slug, 500) : [];
+    const accessible = cases.filter((c) => canAccessHomeLoanRecord(s, c) && !c.deleted);
+    const legacyLeads = targetTenantId
+      ? await firestoreRunSingleFieldQuery('leads', 'tenantId', targetTenantId, 500)
+      : [];
+    const summary = buildHomeLoanDashboardSummary(accessible, legacyLeads, {
+      month: req.query?.month,
+      year: req.query?.year,
+      product: req.query?.product
+    });
+    return res.json({ ok: true, serverStorageReady: true, summary });
+  } catch (err) {
+    console.error('Home Loan summary error:', err && err.message ? err.message : err);
+    return res.status(502).json({ error: 'Unable to compute HOME LOAN summary.' });
+  }
+});
+
+// --- INSURANCE MANAGEMENT MODULE APIs (Separate from Finance & Home Loan, Tenant-Isolated) ---
+const insuranceWebhookRetryQueue = []; // Bounded retry queue for failed website webhook writes
+const insurancePreviewIdempotency = new Map(); // Bounded key -> { docId, deduplicated, ts }
+
+function getInsuranceWebhookSecret() {
+  return String(process.env.INSURANCE_WEBHOOK_SECRET || '').trim();
+}
+
+function getDefaultInsuranceTenantId() {
+  return String(process.env.INSURANCE_DEFAULT_TENANT_ID || 'heritage auto finance').trim().toLowerCase() || 'heritage auto finance';
+}
+
+function verifyInsuranceWebhookAuth(req) {
+  const secret = getInsuranceWebhookSecret();
+  if (!secret) return { ok: true, mode: 'open-preview-no-secret' };
+  const sigHeader = String(req.headers['x-webhook-signature'] || '').replace(/^sha256=/i, '').trim();
+  if (sigHeader) {
+    const expected = crypto.createHmac('sha256', secret).update(JSON.stringify(req.body || {})).digest('hex');
+    if (timingSafeMatch(sigHeader, expected)) return { ok: true, mode: 'hmac-sha256' };
+    return { ok: false, error: 'Invalid website insurance webhook HMAC-SHA256 signature.' };
+  }
+  const sharedHeader = String(req.headers['x-insurance-webhook-secret'] || '').trim();
+  if (sharedHeader && timingSafeMatch(sharedHeader, secret)) {
+    return { ok: true, mode: 'shared-secret' };
+  }
+  return { ok: false, error: 'Missing or invalid website insurance webhook authentication header.' };
+}
+
+function rememberInsuranceIdempotency(key, result) {
+  if (!key) return;
+  insurancePreviewIdempotency.set(key, { ...result, ts: Date.now() });
+  if (insurancePreviewIdempotency.size > 1000) {
+    const oldest = insurancePreviewIdempotency.keys().next().value;
+    insurancePreviewIdempotency.delete(oldest);
+  }
+}
+
+async function fetchTenantInsuranceCollection(collectionId, tenantId, limit = 500) {
+  const slug = toTenantSlugServer(tenantId);
+  if (!slug || !getFirebaseServiceAccount()) return [];
+  return firestoreRunSingleFieldQuery(collectionId, 'tenantSlug', slug, limit);
+}
+
+app.get('/api/insurance/config', (_req, res) => {
+  res.json({
+    ok: true,
+    module: 'insurance',
+    products: DEFAULT_INSURANCE_PRODUCTS,
+    statuses: INSURANCE_LEAD_STATUSES,
+    sources: INSURANCE_LEAD_SOURCES,
+    paymentStatuses: POLICY_PAYMENT_STATUSES,
+    policyStatuses: POLICY_STATUSES,
+    payoutStatuses: INSURANCE_PAYOUT_STATUSES,
+    dynamicFieldSchema: INSURANCE_DYNAMIC_FIELD_SCHEMA,
+    webhookEndpoint: '/api/webhooks/website-insurance-enquiry',
+    webhookSecretConfigured: Boolean(getInsuranceWebhookSecret()),
+    serverStorageReady: Boolean(getFirebaseServiceAccount())
+  });
+});
+
+// Inbound Website Insurance Enquiry Webhook (does NOT affect finance forms/leads)
+app.post('/api/webhooks/website-insurance-enquiry', async (req, res) => {
+  if (isRateLimited(req, 'ins-web-enquiry', 60, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many insurance enquiry requests. Please retry shortly.' });
+  }
+  const authCheck = verifyInsuranceWebhookAuth(req);
+  if (!authCheck.ok) {
+    return res.status(401).json({ error: authCheck.error });
+  }
+
+  const body = req.body && typeof req.body === 'object' ? req.body : {};
+  const classification = classifyWebsiteEnquiry(body);
+  if (!classification.isInsurance) {
+    return res.status(422).json({
+      ok: false,
+      route: classification.route || 'finance',
+      reason: classification.reason,
+      error: 'Enquiry does not appear to be an Insurance request. Submit finance enquiries to the existing finance lead workflow.'
+    });
+  }
+
+  const tenantId = (authCheck.mode !== 'open-preview-no-secret' && body.tenantId)
+    ? String(body.tenantId).trim().toLowerCase().slice(0, 120)
+    : getDefaultInsuranceTenantId();
+  const idempotencyKey = String(req.headers['x-idempotency-key'] || body.idempotencyKey || '').trim().slice(0, 120);
+  if (idempotencyKey && insurancePreviewIdempotency.has(idempotencyKey)) {
+    const cached = insurancePreviewIdempotency.get(idempotencyKey);
+    return res.status(200).json({ ok: true, idempotentReplay: true, leadId: cached.docId, deduplicated: cached.deduplicated, action: cached.action, source: 'Website' });
+  }
+
+  let incomingLead;
+  try {
+    incomingLead = normalizeInsuranceLead(
+      {
+        ...body,
+        insuranceType: classification.insuranceType || body.insuranceType || body.product,
+        leadSource: 'Website',
+        enquiryAt: body.enquiryAt || new Date().toISOString()
+      },
+      { tenantId, role: 'website', isWebsite: true }
+    );
+  } catch (err) {
+    return res.status(err.status || 400).json({ error: err.message || 'Invalid insurance enquiry payload.' });
+  }
+
+  if (!getFirebaseServiceAccount()) {
+    return res.status(202).json({
+      ok: true,
+      serverStorageReady: false,
+      previewMode: true,
+      leadId: sanitizeDocId(`${incomingLead.tenantSlug}_${generateInsuranceId('INSL')}`),
+      deduplicated: false,
+      action: 'preview_accepted',
+      classification,
+      lead: incomingLead,
+      source: 'Website'
+    });
+  }
+
+  try {
+    const existingLeads = await fetchTenantInsuranceCollection('insuranceLeads', tenantId, 500);
+    const dup = findDuplicateInsuranceLead(existingLeads, incomingLead);
+    if (dup && dup.match && dup.match.docId) {
+      const merged = mergeDuplicateEnquiry(dup.match, incomingLead, dup.matchedOn);
+      await firestoreUpsertDoc('insuranceLeads', dup.match.docId, merged);
+      rememberInsuranceIdempotency(idempotencyKey, { docId: dup.match.docId, deduplicated: true, action: 'merged' });
+      return res.status(200).json({
+        ok: true,
+        leadId: dup.match.docId,
+        deduplicated: true,
+        matchedOn: dup.matchedOn,
+        action: 'merged',
+        enquiryCount: merged.enquiryCount,
+        source: 'Website'
+      });
+    }
+
+    const docId = sanitizeDocId(`${incomingLead.tenantSlug}_${generateInsuranceId('INSL')}`);
+    await firestoreUpsertDoc('insuranceLeads', docId, incomingLead);
+    rememberInsuranceIdempotency(idempotencyKey, { docId, deduplicated: false, action: 'created' });
+    return res.status(201).json({
+      ok: true,
+      leadId: docId,
+      deduplicated: false,
+      action: 'created',
+      source: 'Website',
+      insuranceType: incomingLead.insuranceType
+    });
+  } catch (err) {
+    console.error('Website insurance enquiry persistence failed:', err && err.message ? err.message : err);
+    if (insuranceWebhookRetryQueue.length < 100) {
+      insuranceWebhookRetryQueue.push({
+        queueId: generateInsuranceId('INSQ'),
+        tenantId,
+        idempotencyKey,
+        payload: incomingLead,
+        attempts: 1,
+        lastError: String(err && err.message ? err.message : err).slice(0, 200),
+        queuedAt: new Date().toISOString()
+      });
+    }
+    return res.status(503).json({
+      ok: false,
+      retryable: true,
+      queued: true,
+      error: 'Insurance enquiry could not be stored right now. Added to retry queue; client may retry safely.'
+    });
+  }
+});
+
+app.get('/api/insurance/webhook-queue', requireAnyAuthenticatedSession, (req, res) => {
+  if (!canManageInsuranceCommissions(req.authSession)) {
+    return res.status(403).json({ error: 'Only Admin/Owner can inspect the insurance webhook retry queue.' });
+  }
+  const s = req.authSession;
+  const scoped = s.role === 'superadmin'
+    ? insuranceWebhookRetryQueue
+    : insuranceWebhookRetryQueue.filter((q) => q.tenantId === s.tenantId);
+  return res.json({
+    ok: true,
+    queuedCount: scoped.length,
+    items: scoped.map((q) => ({ queueId: q.queueId, attempts: q.attempts, lastError: q.lastError, queuedAt: q.queuedAt, insuranceType: q.payload?.insuranceType || '' }))
+  });
+});
+
+app.post('/api/insurance/webhook-queue/retry', requireAnyAuthenticatedSession, async (req, res) => {
+  if (!canManageInsuranceCommissions(req.authSession)) {
+    return res.status(403).json({ error: 'Only Admin/Owner can retry queued insurance enquiries.' });
+  }
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'FIREBASE_SERVICE_ACCOUNT_JSON is required to flush queued enquiries.' });
+  }
+  const s = req.authSession;
+  let processed = 0;
+  let failed = 0;
+  for (let i = insuranceWebhookRetryQueue.length - 1; i >= 0; i--) {
+    const item = insuranceWebhookRetryQueue[i];
+    if (s.role !== 'superadmin' && item.tenantId !== s.tenantId) continue;
+    try {
+      const existing = await fetchTenantInsuranceCollection('insuranceLeads', item.tenantId, 500);
+      const dup = findDuplicateInsuranceLead(existing, item.payload);
+      if (dup && dup.match && dup.match.docId) {
+        const merged = mergeDuplicateEnquiry(dup.match, item.payload, dup.matchedOn);
+        await firestoreUpsertDoc('insuranceLeads', dup.match.docId, merged);
+      } else {
+        const docId = sanitizeDocId(`${item.payload.tenantSlug}_${generateInsuranceId('INSL')}`);
+        await firestoreUpsertDoc('insuranceLeads', docId, item.payload);
+      }
+      insuranceWebhookRetryQueue.splice(i, 1);
+      processed++;
+    } catch (err) {
+      item.attempts++;
+      item.lastError = String(err && err.message ? err.message : err).slice(0, 200);
+      failed++;
+    }
+  }
+  return res.json({ ok: true, processed, failed, remaining: insuranceWebhookRetryQueue.length });
+});
+
+app.get('/api/insurance/leads', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (!getFirebaseServiceAccount()) {
+    return res.json({ ok: true, serverStorageReady: false, leads: [] });
+  }
+  try {
+    const targetTenantId = s.role === 'superadmin'
+      ? String(req.query?.tenantId || '').trim().toLowerCase()
+      : s.tenantId;
+    const rows = targetTenantId ? await fetchTenantInsuranceCollection('insuranceLeads', targetTenantId, 500) : [];
+    const includeDeleted = String(req.query?.includeDeleted || '').toLowerCase() === 'true';
+    const visible = rows.filter((r) => canAccessInsuranceRecord(s, r) && (includeDeleted || r.deleted !== true));
+    visible.sort((a, b) => String(b.updatedAt || b.createdAt || '').localeCompare(String(a.updatedAt || a.createdAt || '')));
+    return res.json({ ok: true, serverStorageReady: true, leads: visible });
+  } catch (err) {
+    console.error('Insurance leads list error:', err && err.message ? err.message : err);
+    return res.status(502).json({ error: 'Unable to load insurance leads.' });
+  }
+});
+
+app.post('/api/insurance/leads', requireAnyAuthenticatedSession, async (req, res) => {
+  if (isRateLimited(req, 'ins-lead-create', 60, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many requests. Please wait.' });
+  }
+  const s = req.authSession;
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'Server storage requires FIREBASE_SERVICE_ACCOUNT_JSON on Render.', serverStorageReady: false });
+  }
+  try {
+    const tenantId = s.role === 'superadmin'
+      ? String(req.body?.tenantId || getDefaultInsuranceTenantId()).trim().toLowerCase()
+      : s.tenantId;
+    const record = normalizeInsuranceLead(req.body || {}, { tenantId, role: s.role, staffId: s.staffId || '' });
+    const allowDuplicate = Boolean(req.body?.allowDuplicate);
+    if (!allowDuplicate) {
+      const existing = await fetchTenantInsuranceCollection('insuranceLeads', tenantId, 500);
+      const dup = findDuplicateInsuranceLead(existing, record);
+      if (dup && dup.match && dup.match.docId) {
+        const merged = mergeDuplicateEnquiry(dup.match, record, dup.matchedOn);
+        await firestoreUpsertDoc('insuranceLeads', dup.match.docId, merged);
+        return res.status(200).json({ ok: true, leadId: dup.match.docId, deduplicated: true, matchedOn: dup.matchedOn, record: { docId: dup.match.docId, ...merged } });
+      }
+    }
+    const leadId = sanitizeDocId(`${record.tenantSlug}_${generateInsuranceId('INSL')}`);
+    await firestoreUpsertDoc('insuranceLeads', leadId, record);
+    return res.status(201).json({ ok: true, leadId, deduplicated: false, record: { docId: leadId, ...record } });
+  } catch (err) {
+    return res.status(err.status || 502).json({ error: err.message || 'Unable to save insurance lead.' });
+  }
+});
+
+app.put('/api/insurance/leads/:leadId', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'Server storage requires FIREBASE_SERVICE_ACCOUNT_JSON on Render.', serverStorageReady: false });
+  }
+  const leadId = sanitizeDocId(req.params.leadId);
+  try {
+    const existing = await firestoreGetDoc(`insuranceLeads/${encodeURIComponent(leadId)}`);
+    if (!existing) return res.status(404).json({ error: 'Insurance lead not found.' });
+    if (!canAccessInsuranceRecord(s, existing)) return res.status(403).json({ error: 'Access denied for this insurance lead.' });
+    const merged = normalizeInsuranceLead({ ...existing, ...(req.body || {}), tenantId: existing.tenantId }, { tenantId: existing.tenantId, role: s.role, staffId: s.staffId || '' });
+    merged.createdAt = existing.createdAt || merged.createdAt;
+    merged.enquiryHistory = Array.isArray(existing.enquiryHistory) ? existing.enquiryHistory : [];
+    const statusHistory = Array.isArray(existing.statusHistory) ? existing.statusHistory.slice(-49) : [];
+    if (req.body?.status && req.body.status !== existing.status) {
+      statusHistory.push({
+        fromStatus: existing.status,
+        toStatus: merged.status,
+        changedAt: new Date().toISOString(),
+        actorRole: s.role,
+        actorId: s.staffId || s.tenantId,
+        remarks: String(req.body?.statusRemarks || '').slice(0, 240)
+      });
+    }
+    merged.statusHistory = statusHistory;
+    await firestoreUpsertDoc('insuranceLeads', leadId, merged);
+    return res.json({ ok: true, leadId, record: { docId: leadId, ...merged } });
+  } catch (err) {
+    return res.status(err.status || 502).json({ error: err.message || 'Unable to update insurance lead.' });
+  }
+});
+
+app.delete('/api/insurance/leads/:leadId', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (!canDeleteInsuranceRecord(s)) {
+    return res.status(403).json({ error: 'Only Super Admin, Tenant Owner, or Tenant Admin can delete insurance leads.' });
+  }
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'Server storage requires FIREBASE_SERVICE_ACCOUNT_JSON on Render.', serverStorageReady: false });
+  }
+  const leadId = sanitizeDocId(req.params.leadId);
+  try {
+    const existing = await firestoreGetDoc(`insuranceLeads/${encodeURIComponent(leadId)}`);
+    if (!existing) return res.status(404).json({ error: 'Insurance lead not found.' });
+    if (!canAccessInsuranceRecord(s, existing)) return res.status(403).json({ error: 'Cross-tenant delete denied.' });
+    await firestorePatchFields(`insuranceLeads/${encodeURIComponent(leadId)}`, toFirestoreFields({ deleted: true, updatedAt: new Date().toISOString() }));
+    return res.json({ ok: true, leadId, deleted: true });
+  } catch (err) {
+    return res.status(502).json({ error: err.message || 'Unable to delete insurance lead.' });
+  }
+});
+
+app.get('/api/insurance/policies', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (!getFirebaseServiceAccount()) {
+    return res.json({ ok: true, serverStorageReady: false, policies: [] });
+  }
+  try {
+    const targetTenantId = s.role === 'superadmin' ? String(req.query?.tenantId || '').trim().toLowerCase() : s.tenantId;
+    const rows = targetTenantId ? await fetchTenantInsuranceCollection('insurancePolicies', targetTenantId, 500) : [];
+    const visible = rows
+      .filter((r) => canAccessInsuranceRecord(s, r) && r.deleted !== true)
+      .map((r) => ({ ...r, policyStatus: computePolicyStatus(r) }));
+    visible.sort((a, b) => String(a.policyExpiryDate || '9999').localeCompare(String(b.policyExpiryDate || '9999')));
+    return res.json({ ok: true, serverStorageReady: true, policies: visible });
+  } catch (err) {
+    return res.status(502).json({ error: 'Unable to load insurance policies.' });
+  }
+});
+
+app.post('/api/insurance/policies', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'Server storage requires FIREBASE_SERVICE_ACCOUNT_JSON on Render.', serverStorageReady: false });
+  }
+  try {
+    const tenantId = s.role === 'superadmin' ? String(req.body?.tenantId || getDefaultInsuranceTenantId()).trim().toLowerCase() : s.tenantId;
+    const [existingPolicies, rules] = await Promise.all([
+      fetchTenantInsuranceCollection('insurancePolicies', tenantId, 500),
+      fetchTenantInsuranceCollection('insuranceCommissionRules', tenantId, 200)
+    ]);
+    const record = normalizeInsurancePolicy(req.body || {}, { tenantId, role: s.role, staffId: s.staffId || '' }, rules);
+    if (!canManageInsuranceCommissions(s)) {
+      record.paidAmount = 0;
+      record.payoutStatus = 'Pending';
+      record.pendingPayout = record.netHeritageCommission;
+    }
+    const dup = findDuplicatePolicy(existingPolicies, record);
+    if (dup) {
+      return res.status(409).json({ error: `Duplicate policy detected: ${record.policyNumber} (${record.insuranceCompany}) already exists.`, existingPolicyId: dup.docId });
+    }
+    const policyId = sanitizeDocId(`${record.tenantSlug}_${record.policyNumber}`);
+    await firestoreUpsertDoc('insurancePolicies', policyId, record);
+    return res.status(201).json({ ok: true, policyId, record: { docId: policyId, ...record } });
+  } catch (err) {
+    return res.status(err.status || 502).json({ error: err.message || 'Unable to save insurance policy.' });
+  }
+});
+
+app.put('/api/insurance/policies/:policyId', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'Server storage requires FIREBASE_SERVICE_ACCOUNT_JSON on Render.', serverStorageReady: false });
+  }
+  const policyId = sanitizeDocId(req.params.policyId);
+  try {
+    const existing = await firestoreGetDoc(`insurancePolicies/${encodeURIComponent(policyId)}`);
+    if (!existing) return res.status(404).json({ error: 'Insurance policy not found.' });
+    if (!canAccessInsuranceRecord(s, existing)) return res.status(403).json({ error: 'Access denied for this policy.' });
+    const [existingPolicies, rules] = await Promise.all([
+      fetchTenantInsuranceCollection('insurancePolicies', existing.tenantId, 500),
+      fetchTenantInsuranceCollection('insuranceCommissionRules', existing.tenantId, 200)
+    ]);
+    const body = req.body || {};
+    const merged = normalizeInsurancePolicy({ ...existing, ...body, tenantId: existing.tenantId }, { tenantId: existing.tenantId, role: s.role, staffId: s.staffId || '' }, rules);
+    merged.createdAt = existing.createdAt || merged.createdAt;
+    if (!canManageInsuranceCommissions(s)) {
+      merged.commissionPct = existing.commissionPct;
+      merged.commissionAmount = existing.commissionAmount;
+      merged.dealerAgentShare = existing.dealerAgentShare;
+      merged.employeeShare = existing.employeeShare;
+      merged.otherDeductions = existing.otherDeductions;
+      merged.netHeritageCommission = existing.netHeritageCommission;
+      merged.paidAmount = existing.paidAmount;
+      merged.pendingPayout = existing.pendingPayout;
+      merged.payoutStatus = existing.payoutStatus;
+    }
+    const dup = findDuplicatePolicy(existingPolicies, merged, policyId);
+    if (dup) {
+      return res.status(409).json({ error: `Duplicate policy detected: ${merged.policyNumber} (${merged.insuranceCompany}) already exists.` });
+    }
+    await firestoreUpsertDoc('insurancePolicies', policyId, merged);
+    return res.json({ ok: true, policyId, record: { docId: policyId, ...merged } });
+  } catch (err) {
+    return res.status(err.status || 502).json({ error: err.message || 'Unable to update insurance policy.' });
+  }
+});
+
+app.delete('/api/insurance/policies/:policyId', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (!canDeleteInsuranceRecord(s)) {
+    return res.status(403).json({ error: 'Only Super Admin, Tenant Owner, or Tenant Admin can delete insurance policies.' });
+  }
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'Server storage requires FIREBASE_SERVICE_ACCOUNT_JSON on Render.', serverStorageReady: false });
+  }
+  const policyId = sanitizeDocId(req.params.policyId);
+  try {
+    const existing = await firestoreGetDoc(`insurancePolicies/${encodeURIComponent(policyId)}`);
+    if (!existing) return res.status(404).json({ error: 'Insurance policy not found.' });
+    if (!canAccessInsuranceRecord(s, existing)) return res.status(403).json({ error: 'Cross-tenant delete denied.' });
+    await firestorePatchFields(`insurancePolicies/${encodeURIComponent(policyId)}`, toFirestoreFields({ deleted: true, policyStatus: 'Cancelled', updatedAt: new Date().toISOString() }));
+    return res.json({ ok: true, policyId, deleted: true });
+  } catch (err) {
+    return res.status(502).json({ error: err.message || 'Unable to delete insurance policy.' });
+  }
+});
+
+app.get('/api/insurance/rules', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (!getFirebaseServiceAccount()) return res.json({ ok: true, serverStorageReady: false, rules: [] });
+  try {
+    const targetTenantId = s.role === 'superadmin' ? String(req.query?.tenantId || '').trim().toLowerCase() : s.tenantId;
+    const rows = targetTenantId ? await fetchTenantInsuranceCollection('insuranceCommissionRules', targetTenantId, 200) : [];
+    return res.json({ ok: true, serverStorageReady: true, rules: rows });
+  } catch (err) {
+    return res.status(502).json({ error: 'Unable to load insurance commission rules.' });
+  }
+});
+
+app.post('/api/insurance/rules', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  if (!canManageInsuranceCommissions(s)) {
+    return res.status(403).json({ error: 'Only Admin/Owner can configure insurance commission rules.' });
+  }
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'Server storage requires FIREBASE_SERVICE_ACCOUNT_JSON on Render.', serverStorageReady: false });
+  }
+  const tenantId = s.role === 'superadmin' ? String(req.body?.tenantId || getDefaultInsuranceTenantId()).trim().toLowerCase() : s.tenantId;
+  const tenantSlug = toTenantSlugServer(tenantId);
+  const insuranceCompany = String(req.body?.insuranceCompany || '').trim().slice(0, 120);
+  const insuranceProduct = String(req.body?.insuranceProduct || 'All').trim().slice(0, 80);
+  if (!insuranceCompany) return res.status(400).json({ error: 'Insurance Company is required.' });
+  const rule = {
+    module: 'insurance',
+    tenantId,
+    tenantSlug,
+    insuranceCompany,
+    insuranceProduct,
+    commissionPct: Math.max(0, Math.min(100, Number(req.body?.commissionPct) || 0)),
+    flatCommission: Math.max(0, Math.round(Number(req.body?.flatCommission) || 0)),
+    dealerAgentShare: Math.max(0, Math.round(Number(req.body?.dealerAgentShare) || 0)),
+    employeeShare: Math.max(0, Math.round(Number(req.body?.employeeShare) || 0)),
+    otherDeductions: Math.max(0, Math.round(Number(req.body?.otherDeductions) || 0)),
+    updatedAt: new Date().toISOString()
+  };
+  try {
+    const ruleId = sanitizeDocId(`${tenantSlug}_${insuranceCompany}_${insuranceProduct}`.toLowerCase());
+    await firestoreUpsertDoc('insuranceCommissionRules', ruleId, rule);
+    return res.status(201).json({ ok: true, ruleId, rule: { docId: ruleId, ...rule } });
+  } catch (err) {
+    return res.status(502).json({ error: err.message || 'Unable to save insurance commission rule.' });
+  }
+});
+
+app.get('/api/insurance/summary', requireAnyAuthenticatedSession, async (req, res) => {
+  const s = req.authSession;
+  const filters = {
+    fromDate: req.query?.fromDate,
+    toDate: req.query?.toDate,
+    month: req.query?.month,
+    year: req.query?.year,
+    employee: req.query?.employee,
+    product: req.query?.product,
+    status: req.query?.status
+  };
+  if (!getFirebaseServiceAccount()) {
+    return res.json({
+      ok: true,
+      serverStorageReady: false,
+      kpis: buildInsuranceDashboardSummary([], [], [], filters),
+      payout: buildInsurancePayoutSummary([], [], filters),
+      report: req.query?.reportType ? buildInsuranceReportRows(String(req.query.reportType), [], [], [], filters) : null
+    });
+  }
+  try {
+    const targetTenantId = s.role === 'superadmin' ? String(req.query?.tenantId || '').trim().toLowerCase() : s.tenantId;
+    const [leads, policies, rules] = targetTenantId
+      ? await Promise.all([
+          fetchTenantInsuranceCollection('insuranceLeads', targetTenantId, 500),
+          fetchTenantInsuranceCollection('insurancePolicies', targetTenantId, 500),
+          fetchTenantInsuranceCollection('insuranceCommissionRules', targetTenantId, 200)
+        ])
+      : [[], [], []];
+    const visLeads = leads.filter((l) => canAccessInsuranceRecord(s, l) && l.deleted !== true);
+    const visPolicies = policies.filter((p) => canAccessInsuranceRecord(s, p) && p.deleted !== true);
+    return res.json({
+      ok: true,
+      serverStorageReady: true,
+      kpis: buildInsuranceDashboardSummary(visLeads, visPolicies, rules, filters),
+      payout: buildInsurancePayoutSummary(visPolicies, rules, filters),
+      report: req.query?.reportType ? buildInsuranceReportRows(String(req.query.reportType), visLeads, visPolicies, rules, filters) : null
+    });
+  } catch (err) {
+    return res.status(502).json({ error: 'Unable to compute insurance summary.' });
+  }
 });
 
 app.get('/api/admin/status', (req, res) => {
