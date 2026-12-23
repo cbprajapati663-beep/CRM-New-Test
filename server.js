@@ -9,7 +9,13 @@ const ROOT = __dirname;
 
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
-app.use(express.json({ limit: '64kb' }));
+app.use(express.json({
+  limit: '64kb',
+  verify: (req, _res, buffer) => {
+    // Preserve the exact request bytes for Meta's X-Hub-Signature-256 verification.
+    req.rawBody = Buffer.from(buffer);
+  }
+}));
 
 // Safe baseline security headers without blocking AI Studio iframe preview.
 app.use((req, res, next) => {
@@ -535,6 +541,55 @@ function getWebhookSecret() {
   return String(process.env.LENDER_WEBHOOK_SECRET || '').trim();
 }
 
+function getMetaAppSecret() {
+  return String(process.env.META_APP_SECRET || '').trim();
+}
+
+function getWhatsAppWebhookVerifyToken() {
+  return String(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
+}
+
+async function persistWhatsAppWebhookEvent(event) {
+  const baseUrl = getFirestoreBaseUrl();
+  const accessToken = await getGoogleAccessToken();
+  if (!baseUrl || !accessToken) {
+    throw new Error('Firebase service account is not configured for WhatsApp webhook persistence.');
+  }
+
+  const documentId = crypto.createHash('sha256')
+    .update([event.eventType, event.phoneNumberId, event.messageId, event.status, event.timestamp].join(':'))
+    .digest('hex')
+    .slice(0, 40);
+  const fields = {
+    eventType: { stringValue: String(event.eventType || '') },
+    phoneNumberId: { stringValue: String(event.phoneNumberId || '') },
+    messageId: { stringValue: String(event.messageId || '') },
+    from: { stringValue: String(event.from || '') },
+    status: { stringValue: String(event.status || '') },
+    messageType: { stringValue: String(event.messageType || '') },
+    text: { stringValue: String(event.text || '').slice(0, 4000) },
+    eventTimestamp: { stringValue: String(event.timestamp || '') },
+    receivedAt: { timestampValue: new Date().toISOString() },
+    payloadJson: { stringValue: JSON.stringify(event.payload || {}).slice(0, 60000) }
+  };
+
+  const url = `${baseUrl}/whatsappWebhookEvents?documentId=${encodeURIComponent(documentId)}`;
+  const response = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ fields })
+  });
+  if (response.status === 409) return { duplicate: true, documentId };
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data?.error?.message || `Firestore webhook write failed (${response.status}).`);
+  }
+  return { duplicate: false, documentId };
+}
+
 function getCronSecret() {
   return String(process.env.AUTOMATION_CRON_SECRET || '').trim();
 }
@@ -930,6 +985,84 @@ app.post('/api/ocr/verify-document', express.json({ limit: '16mb' }), requirePro
     console.error('OCR verification error:', err && err.message ? err.message : err);
     const status = err && Number(err.status) === 403 ? 403 : 502;
     return res.status(status).json({ error: 'OCR verification failed. Check GEMINI_API_KEY and document clarity.' });
+  }
+});
+
+// Meta WhatsApp Cloud API webhook verification and event receiver.
+app.get('/api/webhooks/whatsapp', (req, res) => {
+  const mode = String(req.query['hub.mode'] || '');
+  const token = String(req.query['hub.verify_token'] || '');
+  const challenge = String(req.query['hub.challenge'] || '');
+  const expectedToken = getWhatsAppWebhookVerifyToken();
+
+  if (mode === 'subscribe' && expectedToken && token && timingSafeMatch(token, expectedToken)) {
+    return res.status(200).type('text/plain').send(challenge);
+  }
+  return res.sendStatus(403);
+});
+
+app.post('/api/webhooks/whatsapp', async (req, res) => {
+  const appSecret = getMetaAppSecret();
+  if (!appSecret) {
+    return res.status(503).json({ error: 'META_APP_SECRET is not configured on the CRM API.' });
+  }
+
+  const signatureHeader = String(req.headers['x-hub-signature-256'] || '');
+  const suppliedSignature = signatureHeader.replace(/^sha256=/i, '').trim();
+  const rawBody = Buffer.isBuffer(req.rawBody) ? req.rawBody : Buffer.from('');
+  const expectedSignature = crypto.createHmac('sha256', appSecret).update(rawBody).digest('hex');
+  if (!suppliedSignature || !timingSafeMatch(suppliedSignature, expectedSignature)) {
+    return res.status(401).json({ error: 'Invalid Meta webhook signature.' });
+  }
+
+  const body = req.body || {};
+  if (body.object !== 'whatsapp_business_account') {
+    return res.status(404).json({ error: 'Unsupported webhook object.' });
+  }
+
+  let saved = 0;
+  let duplicates = 0;
+  try {
+    for (const entry of (Array.isArray(body.entry) ? body.entry : [])) {
+      for (const change of (Array.isArray(entry?.changes) ? entry.changes : [])) {
+        const value = change?.value || {};
+        const phoneNumberId = String(value?.metadata?.phone_number_id || '');
+        for (const message of (Array.isArray(value.messages) ? value.messages : [])) {
+          const event = {
+            eventType: 'message',
+            phoneNumberId,
+            messageId: String(message?.id || ''),
+            from: String(message?.from || ''),
+            status: '',
+            messageType: String(message?.type || ''),
+            text: String(message?.text?.body || message?.button?.text || message?.interactive?.button_reply?.title || ''),
+            timestamp: String(message?.timestamp || ''),
+            payload: message
+          };
+          const result = await persistWhatsAppWebhookEvent(event);
+          if (result.duplicate) duplicates++; else saved++;
+        }
+        for (const status of (Array.isArray(value.statuses) ? value.statuses : [])) {
+          const event = {
+            eventType: 'status',
+            phoneNumberId,
+            messageId: String(status?.id || ''),
+            from: String(status?.recipient_id || ''),
+            status: String(status?.status || ''),
+            messageType: '',
+            text: '',
+            timestamp: String(status?.timestamp || ''),
+            payload: status
+          };
+          const result = await persistWhatsAppWebhookEvent(event);
+          if (result.duplicate) duplicates++; else saved++;
+        }
+      }
+    }
+    return res.status(200).json({ ok: true, saved, duplicates });
+  } catch (error) {
+    console.error('WhatsApp webhook persistence error:', error?.message || error);
+    return res.status(500).json({ error: 'WhatsApp webhook event could not be stored. Meta may retry delivery.' });
   }
 });
 
