@@ -25,6 +25,10 @@ services:
         sync: false
       - key: WHATSAPP_PHONE_NUMBER_ID
         sync: false
+      - key: META_APP_SECRET
+        sync: false
+      - key: WHATSAPP_WEBHOOK_VERIFY_TOKEN
+        sync: false
       - key: LENDER_WEBHOOK_SECRET
         sync: false
       - key: AUTOMATION_CRON_SECRET
