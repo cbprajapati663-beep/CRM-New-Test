@@ -1,6 +1,20 @@
 const crypto = require('crypto');
 const express = require('express');
 const path = require('path');
+const {
+  ALLOWED_SYNC_TYPES,
+  getMetaCoexistenceConfig,
+  encryptToken,
+  decryptToken,
+  verifyMetaWebhookSignature,
+  verifyMetaWebhookChallenge,
+  buildEventIdempotencyKey,
+  sanitizeDocId,
+  normalizeCoexistenceWebhookPayload,
+  exchangeMetaOAuthCode,
+  triggerSmbAppSync,
+  toFirestoreFields
+} = require('./server/whatsapp-coexistence');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -9,13 +23,67 @@ const ROOT = __dirname;
 
 app.disable('x-powered-by');
 app.set('trust proxy', 1);
-app.use(express.json({
-  limit: '64kb',
-  verify: (req, _res, buffer) => {
-    // Preserve the exact request bytes for Meta's X-Hub-Signature-256 verification.
-    req.rawBody = Buffer.from(buffer);
+
+// Mount Meta WhatsApp webhook with raw body bytes BEFORE global express.json()
+// so X-Hub-Signature-256 HMAC verification runs against exact unmodified payload bytes
+// and large coexistence history sync chunks bypass the 64kb CRM JSON limit.
+app.get('/api/webhooks/whatsapp', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const cfg = getMetaCoexistenceConfig();
+  const check = verifyMetaWebhookChallenge(req.query, cfg.verifyToken);
+  if (!check.ok) {
+    return res.status(check.status).json({ error: check.error });
   }
-}));
+  return res.status(200).type('text/plain').send(check.challenge);
+});
+
+app.post(
+  '/api/webhooks/whatsapp',
+  express.raw({ type: 'application/json', limit: '10mb' }),
+  async (req, res) => {
+    if (isRateLimited(req, 'wa-meta-webhook', 240, 10 * 60 * 1000)) {
+      return res.status(429).json({ error: 'Too many webhook requests.' });
+    }
+    const cfg = getMetaCoexistenceConfig();
+    if (!cfg.appSecret) {
+      return res.status(503).json({
+        error: 'Meta webhook signature verification requires META_APP_SECRET on the server.'
+      });
+    }
+    const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const sigHeader = req.headers['x-hub-signature-256'];
+    if (!verifyMetaWebhookSignature(rawBody, sigHeader, cfg.appSecret)) {
+      return res.status(401).json({ error: 'Invalid X-Hub-Signature-256 webhook signature.' });
+    }
+    let payload;
+    try {
+      payload = JSON.parse(rawBody.toString('utf8'));
+    } catch {
+      return res.status(400).json({ error: 'Malformed JSON webhook body.' });
+    }
+    try {
+      const summary = await processCoexistenceWebhook(payload);
+      return res.status(200).json({ ok: true, ...summary });
+    } catch (err) {
+      console.error('WhatsApp webhook processing error:', err && err.message ? err.message : err);
+      return res.status(500).json({ error: 'Webhook processing error.' });
+    }
+  }
+);
+
+app.use((err, req, res, next) => {
+  if (req.path === '/api/webhooks/whatsapp') {
+    if (err && err.type === 'entity.too.large') {
+      return res.status(413).json({ error: 'Webhook payload exceeds 10 MB limit.' });
+    }
+    if (err && err.type === 'entity.parse.failed') {
+      return res.status(400).json({ error: 'Malformed webhook body.' });
+    }
+  }
+  next(err);
+});
+
+app.use(express.json({ limit: '64kb' }));
 
 // Safe baseline security headers without blocking AI Studio iframe preview.
 app.use((req, res, next) => {
@@ -366,6 +434,7 @@ async function firestorePatchFields(relativePath, fieldsMap, deleteFieldPaths = 
   const token = await getGoogleAccessToken();
   if (!baseUrl || !token) throw new Error('Firestore service account not configured.');
   const fieldPaths = [...Object.keys(fieldsMap || {}), ...deleteFieldPaths];
+  if (fieldPaths.length === 0) return {};
   const qs = fieldPaths.map((p) => `updateMask.fieldPaths=${encodeURIComponent(p)}`).join('&');
   const resp = await fetch(`${baseUrl}/${relativePath}?${qs}`, {
     method: 'PATCH',
@@ -378,6 +447,296 @@ async function firestorePatchFields(relativePath, fieldsMap, deleteFieldPaths = 
   const data = await resp.json().catch(() => ({}));
   if (!resp.ok) throw new Error(data?.error?.message || `Firestore update failed (${resp.status})`);
   return data;
+}
+
+async function firestoreCreateDocIfAbsent(collectionId, documentId, obj) {
+  const baseUrl = getFirestoreBaseUrl();
+  const token = await getGoogleAccessToken();
+  if (!baseUrl || !token) throw new Error('Firestore service account not configured.');
+  const safeId = sanitizeDocId(documentId);
+  const url = `${baseUrl}/${encodeURIComponent(collectionId)}?documentId=${encodeURIComponent(safeId)}`;
+  const resp = await fetch(url, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${token}`,
+      'Content-Type': 'application/json'
+    },
+    body: JSON.stringify({ fields: toFirestoreFields(obj) })
+  });
+  if (resp.status === 409) {
+    return { created: false, conflict: true, docId: safeId };
+  }
+  const data = await resp.json().catch(() => ({}));
+  if (!resp.ok) {
+    throw new Error(data?.error?.message || `Firestore create failed (${resp.status})`);
+  }
+  return { created: true, conflict: false, docId: safeId, data };
+}
+
+async function firestoreUpsertDoc(collectionId, documentId, obj) {
+  const safeId = sanitizeDocId(documentId);
+  return firestorePatchFields(
+    `${encodeURIComponent(collectionId)}/${encodeURIComponent(safeId)}`,
+    toFirestoreFields(obj)
+  );
+}
+
+// --- WhatsApp Business App Coexistence Persistence & Webhook Processing ---
+const waIdempotencyCache = new Set(); // Bounded fast-path dedupe cache (Firestore docId is durable source)
+const WA_IDEMPOTENCY_CACHE_MAX = 2000;
+const waPhoneTenantCache = new Map(); // phoneNumberId -> { tenantId, tenantSlug, expiresAt }
+
+function rememberIdempotencyKey(key) {
+  if (waIdempotencyCache.has(key)) return false;
+  waIdempotencyCache.add(key);
+  if (waIdempotencyCache.size > WA_IDEMPOTENCY_CACHE_MAX) {
+    const first = waIdempotencyCache.values().next().value;
+    waIdempotencyCache.delete(first);
+  }
+  return true;
+}
+
+async function claimIdempotencyKey(key, meta) {
+  if (waIdempotencyCache.has(key)) return false;
+  if (!getFirebaseServiceAccount()) {
+    return rememberIdempotencyKey(key);
+  }
+  const res = await firestoreCreateDocIfAbsent('whatsappIdempotency', key, {
+    key,
+    sourceField: String(meta?.sourceField || ''),
+    phoneNumberId: String(meta?.phoneNumberId || ''),
+    createdAt: new Date().toISOString()
+  });
+  rememberIdempotencyKey(key);
+  return res.created;
+}
+
+async function resolveTenantByPhoneNumberId(phoneNumberId, wabaId) {
+  const cleanPhoneId = String(phoneNumberId || '').trim();
+  const cleanWabaId = String(wabaId || '').trim();
+  if (!getFirebaseServiceAccount()) return null;
+  if (cleanPhoneId) {
+    const cached = waPhoneTenantCache.get(cleanPhoneId);
+    if (cached && cached.expiresAt > Date.now()) {
+      return { tenantId: cached.tenantId, tenantSlug: cached.tenantSlug };
+    }
+    const rows = await firestoreRunSingleFieldQuery('whatsappAccounts', 'phoneNumberId', cleanPhoneId, 1);
+    if (rows.length > 0 && rows[0].tenantId) {
+      const mapping = {
+        tenantId: String(rows[0].tenantId).trim().toLowerCase(),
+        tenantSlug: String(rows[0].tenantSlug || toTenantSlugServer(rows[0].tenantId))
+      };
+      waPhoneTenantCache.set(cleanPhoneId, { ...mapping, expiresAt: Date.now() + 5 * 60 * 1000 });
+      return mapping;
+    }
+  }
+  if (cleanWabaId) {
+    const rows = await firestoreRunSingleFieldQuery('whatsappAccounts', 'wabaId', cleanWabaId, 1);
+    if (rows.length > 0 && rows[0].tenantId) {
+      return {
+        tenantId: String(rows[0].tenantId).trim().toLowerCase(),
+        tenantSlug: String(rows[0].tenantSlug || toTenantSlugServer(rows[0].tenantId))
+      };
+    }
+  }
+  return null;
+}
+
+async function resolveTenantWhatsAppCredentials(tenantId) {
+  if (!tenantId || tenantId === '*' || !getFirebaseServiceAccount()) return null;
+  const cfg = getMetaCoexistenceConfig();
+  if (!cfg.tokenEncryptionConfigured) return null;
+  const slug = toTenantSlugServer(String(tenantId).trim().toLowerCase());
+  const doc = await firestoreGetDoc(`whatsappAccounts/${encodeURIComponent(slug)}`);
+  if (!doc || !doc.phoneNumberId || !doc.encryptedAccessToken || doc.status === 'disconnected') return null;
+  try {
+    const accessToken = decryptToken(doc.encryptedAccessToken, cfg.tokenEncryptionKey);
+    return {
+      phoneNumberId: String(doc.phoneNumberId),
+      wabaId: String(doc.wabaId || ''),
+      accessToken,
+      version: cfg.graphVersion,
+      source: 'coexistence'
+    };
+  } catch (err) {
+    console.error('Failed to decrypt tenant WhatsApp token:', err && err.message ? err.message : err);
+    return null;
+  }
+}
+
+async function processCoexistenceWebhook(payload) {
+  const normalized = normalizeCoexistenceWebhookPayload(payload);
+  const hasFirestore = Boolean(getFirebaseServiceAccount());
+  let storedMessages = 0;
+  let storedContacts = 0;
+  let storedStatuses = 0;
+  let duplicatesSkipped = 0;
+  let unmappedEvents = 0;
+
+  const tenantLookupCache = new Map();
+  async function lookupTenant(phoneNumberId, wabaId) {
+    const cacheKey = `${phoneNumberId}|${wabaId}`;
+    if (tenantLookupCache.has(cacheKey)) return tenantLookupCache.get(cacheKey);
+    const found = await resolveTenantByPhoneNumberId(phoneNumberId, wabaId);
+    tenantLookupCache.set(cacheKey, found);
+    return found;
+  }
+
+  for (const msg of normalized.messages) {
+    const mapping = hasFirestore ? await lookupTenant(msg.phoneNumberId, msg.wabaId) : null;
+    if (hasFirestore && !mapping) {
+      // Do not consume idempotency key for unmapped phone numbers so retries succeed after linking.
+      unmappedEvents++;
+      continue;
+    }
+    const claimed = await claimIdempotencyKey(msg.idempotencyKey, msg);
+    if (!claimed) {
+      duplicatesSkipped++;
+      continue;
+    }
+    if (hasFirestore && mapping) {
+      await firestoreUpsertDoc('whatsappMessages', msg.idempotencyKey, {
+        tenantId: mapping.tenantId,
+        tenantSlug: mapping.tenantSlug,
+        sourceField: msg.sourceField,
+        phoneNumberId: msg.phoneNumberId,
+        wabaId: msg.wabaId,
+        messageId: msg.messageId,
+        direction: msg.direction,
+        waId: msg.waId,
+        contactName: msg.contactName,
+        type: msg.type,
+        textPreview: msg.textPreview,
+        timestampIso: msg.timestampIso,
+        ingestedAt: new Date().toISOString()
+      });
+    }
+    storedMessages++;
+  }
+
+  for (const st of normalized.statuses) {
+    const mapping = hasFirestore ? await lookupTenant(st.phoneNumberId, st.wabaId) : null;
+    if (hasFirestore && !mapping) {
+      unmappedEvents++;
+      continue;
+    }
+    const claimed = await claimIdempotencyKey(st.idempotencyKey, {
+      sourceField: 'statuses',
+      phoneNumberId: st.phoneNumberId
+    });
+    if (!claimed) {
+      duplicatesSkipped++;
+      continue;
+    }
+    if (hasFirestore && mapping) {
+      await firestoreUpsertDoc('whatsappWebhookEvents', st.idempotencyKey, {
+        tenantId: mapping.tenantId,
+        tenantSlug: mapping.tenantSlug,
+        eventKind: 'status',
+        phoneNumberId: st.phoneNumberId,
+        wabaId: st.wabaId,
+        messageId: st.messageId,
+        status: st.status,
+        recipientId: st.recipientId,
+        timestampIso: st.timestampIso,
+        ingestedAt: new Date().toISOString()
+      });
+    }
+    storedStatuses++;
+  }
+
+  for (const contact of normalized.contacts) {
+    const mapping = hasFirestore ? await lookupTenant(contact.phoneNumberId, contact.wabaId) : null;
+    if (hasFirestore && !mapping) {
+      unmappedEvents++;
+      continue;
+    }
+    const claimed = await claimIdempotencyKey(contact.idempotencyKey, contact);
+    if (!claimed) {
+      duplicatesSkipped++;
+      continue;
+    }
+    if (hasFirestore && mapping) {
+      const contactDocId = sanitizeDocId(`${mapping.tenantSlug}_${contact.waId}`);
+      await firestoreUpsertDoc('whatsappContacts', contactDocId, {
+        tenantId: mapping.tenantId,
+        tenantSlug: mapping.tenantSlug,
+        phoneNumberId: contact.phoneNumberId,
+        wabaId: contact.wabaId,
+        waId: contact.waId,
+        fullName: contact.fullName,
+        action: contact.action,
+        sourceField: contact.sourceField,
+        updatedAt: contact.updatedAt
+      });
+    }
+    storedContacts++;
+  }
+
+  for (const chunk of normalized.historyMeta) {
+    const mapping = hasFirestore ? await lookupTenant(chunk.phoneNumberId, chunk.wabaId) : null;
+    if (hasFirestore && !mapping) {
+      unmappedEvents++;
+      continue;
+    }
+    const claimed = await claimIdempotencyKey(chunk.idempotencyKey, {
+      sourceField: 'history',
+      phoneNumberId: chunk.phoneNumberId
+    });
+    if (!claimed) {
+      duplicatesSkipped++;
+      continue;
+    }
+    if (hasFirestore && mapping) {
+      await firestorePatchFields(
+        `whatsappAccounts/${encodeURIComponent(mapping.tenantSlug)}`,
+        toFirestoreFields({
+          lastHistorySyncAt: chunk.receivedAt,
+          historySyncPhase: chunk.phase,
+          historySyncChunkOrder: chunk.chunkOrder,
+          historySyncProgress: chunk.progress
+        })
+      );
+    }
+  }
+
+  for (const acct of normalized.accountUpdates) {
+    const mapping = hasFirestore ? await lookupTenant(acct.phoneNumberId, acct.wabaId) : null;
+    if (hasFirestore && !mapping) {
+      unmappedEvents++;
+      continue;
+    }
+    const claimed = await claimIdempotencyKey(acct.idempotencyKey, {
+      sourceField: 'account_update',
+      phoneNumberId: acct.phoneNumberId
+    });
+    if (!claimed) {
+      duplicatesSkipped++;
+      continue;
+    }
+    if (hasFirestore && mapping) {
+      await firestoreUpsertDoc('whatsappWebhookEvents', acct.idempotencyKey, {
+        tenantId: mapping.tenantId,
+        tenantSlug: mapping.tenantSlug,
+        eventKind: 'account_update',
+        phoneNumberId: acct.phoneNumberId,
+        wabaId: acct.wabaId,
+        event: acct.event,
+        ingestedAt: acct.receivedAt
+      });
+    }
+  }
+
+  return {
+    storedMessages,
+    storedContacts,
+    storedStatuses,
+    historyChunks: normalized.historyMeta.length,
+    accountUpdates: normalized.accountUpdates.length,
+    duplicatesSkipped,
+    unmappedEvents,
+    ignoredFields: normalized.ignoredFields
+  };
 }
 
 function makePbkdf2HashServer(password, saltHex) {
@@ -541,55 +900,6 @@ function getWebhookSecret() {
   return String(process.env.LENDER_WEBHOOK_SECRET || '').trim();
 }
 
-function getMetaAppSecret() {
-  return String(process.env.META_APP_SECRET || '').trim();
-}
-
-function getWhatsAppWebhookVerifyToken() {
-  return String(process.env.WHATSAPP_WEBHOOK_VERIFY_TOKEN || '').trim();
-}
-
-async function persistWhatsAppWebhookEvent(event) {
-  const baseUrl = getFirestoreBaseUrl();
-  const accessToken = await getGoogleAccessToken();
-  if (!baseUrl || !accessToken) {
-    throw new Error('Firebase service account is not configured for WhatsApp webhook persistence.');
-  }
-
-  const documentId = crypto.createHash('sha256')
-    .update([event.eventType, event.phoneNumberId, event.messageId, event.status, event.timestamp].join(':'))
-    .digest('hex')
-    .slice(0, 40);
-  const fields = {
-    eventType: { stringValue: String(event.eventType || '') },
-    phoneNumberId: { stringValue: String(event.phoneNumberId || '') },
-    messageId: { stringValue: String(event.messageId || '') },
-    from: { stringValue: String(event.from || '') },
-    status: { stringValue: String(event.status || '') },
-    messageType: { stringValue: String(event.messageType || '') },
-    text: { stringValue: String(event.text || '').slice(0, 4000) },
-    eventTimestamp: { stringValue: String(event.timestamp || '') },
-    receivedAt: { timestampValue: new Date().toISOString() },
-    payloadJson: { stringValue: JSON.stringify(event.payload || {}).slice(0, 60000) }
-  };
-
-  const url = `${baseUrl}/whatsappWebhookEvents?documentId=${encodeURIComponent(documentId)}`;
-  const response = await fetch(url, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      'Content-Type': 'application/json'
-    },
-    body: JSON.stringify({ fields })
-  });
-  if (response.status === 409) return { duplicate: true, documentId };
-  const data = await response.json().catch(() => ({}));
-  if (!response.ok) {
-    throw new Error(data?.error?.message || `Firestore webhook write failed (${response.status}).`);
-  }
-  return { duplicate: false, documentId };
-}
-
 function getCronSecret() {
   return String(process.env.AUTOMATION_CRON_SECRET || '').trim();
 }
@@ -613,9 +923,18 @@ async function getGeminiClient() {
   return cachedGenAiClient;
 }
 
-async function sendMetaWhatsAppText(to, bodyText) {
-  const cfg = getWhatsAppConfig();
-  if (!cfg.configured) {
+async function sendMetaWhatsAppText(to, bodyText, tenantId) {
+  let creds = null;
+  if (tenantId && tenantId !== '*') {
+    try {
+      creds = await resolveTenantWhatsAppCredentials(tenantId);
+    } catch {}
+  }
+  const fallbackCfg = getWhatsAppConfig();
+  const token = creds ? creds.accessToken : fallbackCfg.token;
+  const phoneNumberId = creds ? creds.phoneNumberId : fallbackCfg.phoneNumberId;
+  const version = creds ? creds.version : fallbackCfg.version;
+  if (!token || !phoneNumberId) {
     const err = new Error('WhatsApp Business Cloud API credentials are not configured.');
     err.status = 503;
     throw err;
@@ -626,11 +945,11 @@ async function sendMetaWhatsAppText(to, bodyText) {
     err.status = 400;
     throw err;
   }
-  const url = `https://graph.facebook.com/${encodeURIComponent(cfg.version)}/${encodeURIComponent(cfg.phoneNumberId)}/messages`;
+  const url = `https://graph.facebook.com/${encodeURIComponent(version)}/${encodeURIComponent(phoneNumberId)}/messages`;
   const resp = await fetch(url, {
     method: 'POST',
     headers: {
-      Authorization: `Bearer ${cfg.token}`,
+      Authorization: `Bearer ${token}`,
       'Content-Type': 'application/json'
     },
     body: JSON.stringify({
@@ -646,7 +965,11 @@ async function sendMetaWhatsAppText(to, bodyText) {
     err.status = 502;
     throw err;
   }
-  return { messageId: data?.messages?.[0]?.id || null, to: normalized };
+  return {
+    messageId: data?.messages?.[0]?.id || null,
+    to: normalized,
+    source: creds ? 'coexistence' : 'global-env'
+  };
 }
 
 function requireAdminOrCron(req, res, next) {
@@ -893,9 +1216,14 @@ app.post('/api/auth/verify-tenant-access', requireAnyAuthenticatedSession, (req,
 });
 
 app.get('/api/integrations/status', (_req, res) => {
+  const metaCfg = getMetaCoexistenceConfig();
   res.json({
     geminiOcrConfigured: Boolean(String(process.env.GEMINI_API_KEY || '').trim()),
     whatsappCloudConfigured: getWhatsAppConfig().configured,
+    metaCoexistenceConfigured: metaCfg.coexistenceConfigured,
+    metaWebhookConfigured: metaCfg.webhookConfigured,
+    metaOauthConfigured: metaCfg.oauthConfigured,
+    metaTokenEncryptionConfigured: metaCfg.tokenEncryptionConfigured,
     webhookSecretConfigured: Boolean(getWebhookSecret()),
     cronSecretConfigured: Boolean(getCronSecret()),
     cibilLiveApiConfigured: Boolean(String(process.env.CIBIL_API_KEY || '').trim()),
@@ -906,6 +1234,345 @@ app.get('/api/integrations/status', (_req, res) => {
     recentWebhookCount: lenderWebhookEvents.length,
     recentReminderRuns: reminderRuns.length
   });
+});
+
+// --- WhatsApp Business App Coexistence APIs (Fail-Closed, Strictly Authenticated) ---
+function requireTenantAdminOrSuper(req, res, next) {
+  requireAnyAuthenticatedSession(req, res, () => {
+    const role = req.authSession.role;
+    if (role !== 'superadmin' && role !== 'tenant_admin') {
+      return res.status(403).json({ error: 'Only Tenant Admin or IT Master Admin can manage WhatsApp Coexistence.' });
+    }
+    next();
+  });
+}
+
+function resolveCoexistenceTenant(req) {
+  const s = req.authSession;
+  if (s.role === 'superadmin') {
+    const requested = String(req.body?.tenantId || req.query?.tenantId || 'heritage auto finance').trim().toLowerCase();
+    return {
+      tenantId: requested || 'heritage auto finance',
+      tenantSlug: toTenantSlugServer(requested || 'heritage auto finance')
+    };
+  }
+  // Never trust client-supplied tenantId for non-superadmin sessions.
+  return {
+    tenantId: s.tenantId,
+    tenantSlug: s.tenantSlug
+  };
+}
+
+app.get('/api/whatsapp/coexistence/config', requireAnyAuthenticatedSession, (_req, res) => {
+  const cfg = getMetaCoexistenceConfig();
+  return res.json({
+    ok: true,
+    configured: cfg.coexistenceConfigured,
+    oauthConfigured: cfg.oauthConfigured,
+    webhookConfigured: cfg.webhookConfigured,
+    tokenEncryptionConfigured: cfg.tokenEncryptionConfigured,
+    appId: cfg.oauthConfigured ? cfg.appId : '',
+    configId: cfg.oauthConfigured ? cfg.configId : '',
+    graphVersion: cfg.graphVersion,
+    featureType: 'whatsapp_business_app_onboarding',
+    sessionInfoVersion: '3'
+  });
+});
+
+app.get('/api/whatsapp/coexistence/status', requireAnyAuthenticatedSession, async (req, res) => {
+  const target = resolveCoexistenceTenant(req);
+  const cfg = getMetaCoexistenceConfig();
+  if (!getFirebaseServiceAccount()) {
+    return res.json({
+      ok: true,
+      configured: cfg.coexistenceConfigured,
+      serverStorageReady: false,
+      connected: false,
+      tenantId: target.tenantId,
+      tenantSlug: target.tenantSlug,
+      message: 'FIREBASE_SERVICE_ACCOUNT_JSON is not configured on this environment.'
+    });
+  }
+  try {
+    const doc = await firestoreGetDoc(`whatsappAccounts/${encodeURIComponent(target.tenantSlug)}`);
+    if (!doc) {
+      return res.json({
+        ok: true,
+        configured: cfg.coexistenceConfigured,
+        serverStorageReady: true,
+        connected: false,
+        tenantId: target.tenantId,
+        tenantSlug: target.tenantSlug
+      });
+    }
+    return res.json({
+      ok: true,
+      configured: cfg.coexistenceConfigured,
+      serverStorageReady: true,
+      connected: doc.status === 'connected' && Boolean(doc.phoneNumberId),
+      status: String(doc.status || 'pending'),
+      tenantId: target.tenantId,
+      tenantSlug: target.tenantSlug,
+      wabaId: String(doc.wabaId || ''),
+      phoneNumberId: String(doc.phoneNumberId || ''),
+      businessId: String(doc.businessId || ''),
+      onboardingEvent: String(doc.onboardingEvent || ''),
+      connectedAt: doc.connectedAt || null,
+      lastHistorySyncAt: doc.lastHistorySyncAt || null,
+      historySyncProgress: Number(doc.historySyncProgress || 0),
+      lastSyncTriggeredAt: doc.lastSyncTriggeredAt || null
+    });
+  } catch (err) {
+    console.error('Coexistence status error:', err && err.message ? err.message : err);
+    return res.status(502).json({ error: 'Unable to read WhatsApp Coexistence status.' });
+  }
+});
+
+app.post('/api/whatsapp/coexistence/session', requireTenantAdminOrSuper, async (req, res) => {
+  if (isRateLimited(req, 'wa-coex-session', 30, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many onboarding session events.' });
+  }
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'FIREBASE_SERVICE_ACCOUNT_JSON is required to store onboarding sessions.' });
+  }
+  const target = resolveCoexistenceTenant(req);
+  const event = String(req.body?.event || '').trim().slice(0, 80);
+  const wabaId = String(req.body?.wabaId || '').replace(/\D/g, '').slice(0, 40);
+  const phoneNumberId = String(req.body?.phoneNumberId || '').replace(/\D/g, '').slice(0, 40);
+  const businessId = String(req.body?.businessId || '').replace(/\D/g, '').slice(0, 40);
+  const currentStep = String(req.body?.currentStep || '').trim().slice(0, 80);
+
+  if (!event) {
+    return res.status(400).json({ error: 'Onboarding event name is required.' });
+  }
+  try {
+    const nowIso = new Date().toISOString();
+    const sessionDocId = buildEventIdempotencyKey(`onboard:${target.tenantSlug}:${event}:${wabaId}:${phoneNumberId}:${nowIso}`).slice(0, 48);
+    await firestoreUpsertDoc('whatsappOnboardingSessions', sessionDocId, {
+      tenantId: target.tenantId,
+      tenantSlug: target.tenantSlug,
+      event,
+      wabaId,
+      phoneNumberId,
+      businessId,
+      currentStep,
+      actorRole: req.authSession.role,
+      recordedAt: nowIso
+    });
+    if (event === 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING' && phoneNumberId && wabaId) {
+      await firestoreUpsertDoc('whatsappAccounts', target.tenantSlug, {
+        tenantId: target.tenantId,
+        tenantSlug: target.tenantSlug,
+        wabaId,
+        phoneNumberId,
+        businessId,
+        onboardingEvent: event,
+        status: 'pending_token',
+        updatedAt: nowIso
+      });
+    }
+    return res.json({ ok: true, sessionDocId, tenantSlug: target.tenantSlug });
+  } catch (err) {
+    console.error('Coexistence session log error:', err && err.message ? err.message : err);
+    return res.status(502).json({ error: 'Failed to log onboarding session.' });
+  }
+});
+
+app.post('/api/whatsapp/coexistence/exchange', requireTenantAdminOrSuper, async (req, res) => {
+  if (isRateLimited(req, 'wa-coex-exchange', 10, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many token exchange attempts.' });
+  }
+  const cfg = getMetaCoexistenceConfig();
+  if (!cfg.oauthConfigured || !cfg.tokenEncryptionConfigured) {
+    return res.status(503).json({
+      error: 'Meta Embedded Signup requires META_APP_ID, META_APP_SECRET, META_EMBEDDED_SIGNUP_CONFIG_ID, and META_TOKEN_ENCRYPTION_KEY on Render.'
+    });
+  }
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'FIREBASE_SERVICE_ACCOUNT_JSON is required to store coexistence credentials securely.' });
+  }
+  const code = String(req.body?.code || '').trim();
+  const wabaId = String(req.body?.wabaId || '').replace(/\D/g, '').slice(0, 40);
+  const phoneNumberId = String(req.body?.phoneNumberId || '').replace(/\D/g, '').slice(0, 40);
+  const businessId = String(req.body?.businessId || '').replace(/\D/g, '').slice(0, 40);
+  const redirectUri = String(req.body?.redirectUri || '').trim();
+
+  if (!code || !wabaId || !phoneNumberId) {
+    return res.status(400).json({ error: 'Authorization code, wabaId, and phoneNumberId are required.' });
+  }
+  const target = resolveCoexistenceTenant(req);
+  try {
+    // Prevent linking an already-claimed phoneNumberId to a different tenant.
+    const existing = await firestoreRunSingleFieldQuery('whatsappAccounts', 'phoneNumberId', phoneNumberId, 2);
+    const conflict = existing.find((row) => row.tenantSlug && row.tenantSlug !== target.tenantSlug);
+    if (conflict) {
+      return res.status(409).json({ error: 'This WhatsApp phone number is already linked to another CRM workspace.' });
+    }
+    const exchanged = await exchangeMetaOAuthCode({
+      code,
+      appId: cfg.appId,
+      appSecret: cfg.appSecret,
+      graphVersion: cfg.graphVersion,
+      redirectUri: redirectUri || undefined
+    });
+    const encryptedAccessToken = encryptToken(exchanged.accessToken, cfg.tokenEncryptionKey);
+    const nowIso = new Date().toISOString();
+    await firestoreUpsertDoc('whatsappAccounts', target.tenantSlug, {
+      tenantId: target.tenantId,
+      tenantSlug: target.tenantSlug,
+      wabaId,
+      phoneNumberId,
+      businessId,
+      status: 'connected',
+      onboardingEvent: 'FINISH_WHATSAPP_BUSINESS_APP_ONBOARDING',
+      tokenType: exchanged.tokenType,
+      tokenExpiresIn: exchanged.expiresIn,
+      encryptedAccessToken,
+      connectedAt: nowIso,
+      updatedAt: nowIso
+    });
+    waPhoneTenantCache.set(phoneNumberId, {
+      tenantId: target.tenantId,
+      tenantSlug: target.tenantSlug,
+      expiresAt: Date.now() + 5 * 60 * 1000
+    });
+    // NOTE: Never call /{phoneNumberId}/register on an active coexistence mobile number.
+    return res.json({
+      ok: true,
+      connected: true,
+      tenantId: target.tenantId,
+      tenantSlug: target.tenantSlug,
+      wabaId,
+      phoneNumberId,
+      connectedAt: nowIso
+    });
+  } catch (err) {
+    console.error('Coexistence token exchange error:', err && err.message ? err.message : err);
+    return res.status(err.status || 502).json({ error: err.message || 'OAuth token exchange failed.' });
+  }
+});
+
+app.post('/api/whatsapp/coexistence/sync', requireTenantAdminOrSuper, async (req, res) => {
+  if (isRateLimited(req, 'wa-coex-sync', 10, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many sync requests. Please wait before retrying.' });
+  }
+  const cfg = getMetaCoexistenceConfig();
+  if (!cfg.tokenEncryptionConfigured || !getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'Server-side coexistence credentials storage is not configured.' });
+  }
+  const target = resolveCoexistenceTenant(req);
+  const requestedTypes = Array.isArray(req.body?.syncTypes)
+    ? req.body.syncTypes.map((t) => String(t).trim()).filter((t) => ALLOWED_SYNC_TYPES.has(t))
+    : ['history', 'smb_app_state_sync'];
+  if (!requestedTypes.length) {
+    return res.status(400).json({ error: 'Provide syncTypes containing "history" and/or "smb_app_state_sync".' });
+  }
+  try {
+    const creds = await resolveTenantWhatsAppCredentials(target.tenantId);
+    if (!creds) {
+      return res.status(404).json({ error: 'No connected WhatsApp Coexistence account found for this workspace.' });
+    }
+    const results = [];
+    for (const syncType of requestedTypes) {
+      const r = await triggerSmbAppSync({
+        phoneNumberId: creds.phoneNumberId,
+        accessToken: creds.accessToken,
+        graphVersion: creds.version,
+        syncType
+      });
+      results.push(r);
+    }
+    const nowIso = new Date().toISOString();
+    await firestorePatchFields(
+      `whatsappAccounts/${encodeURIComponent(target.tenantSlug)}`,
+      toFirestoreFields({ lastSyncTriggeredAt: nowIso })
+    );
+    return res.json({ ok: true, results, triggeredAt: nowIso });
+  } catch (err) {
+    console.error('Coexistence sync trigger error:', err && err.message ? err.message : err);
+    return res.status(err.status || 502).json({ error: err.message || 'Coexistence sync trigger failed.' });
+  }
+});
+
+app.get('/api/whatsapp/coexistence/messages', requireAnyAuthenticatedSession, async (req, res) => {
+  const target = resolveCoexistenceTenant(req);
+  const limit = Math.max(1, Math.min(100, Number(req.query?.limit) || 40));
+  const waIdFilter = String(req.query?.waId || '').replace(/\D/g, '').slice(0, 20);
+  if (!getFirebaseServiceAccount()) {
+    return res.json({ ok: true, serverStorageReady: false, messages: [] });
+  }
+  try {
+    const fetchLimit = Math.max(limit, 100);
+    const rows = await firestoreRunSingleFieldQuery('whatsappMessages', 'tenantSlug', target.tenantSlug, fetchLimit);
+    const filtered = waIdFilter ? rows.filter((m) => String(m.waId || '') === waIdFilter) : rows;
+    filtered.sort((a, b) => String(b.timestampIso || '').localeCompare(String(a.timestampIso || '')));
+    const sanitized = filtered.slice(0, limit).map((m) => ({
+      id: m.docId,
+      direction: m.direction || 'inbound',
+      sourceField: m.sourceField || 'messages',
+      waId: m.waId || '',
+      contactName: m.contactName || '',
+      type: m.type || 'text',
+      textPreview: m.textPreview || '',
+      timestampIso: m.timestampIso || m.ingestedAt || ''
+    }));
+    return res.json({ ok: true, serverStorageReady: true, messages: sanitized });
+  } catch (err) {
+    console.error('Coexistence messages read error:', err && err.message ? err.message : err);
+    return res.status(502).json({ error: 'Unable to fetch WhatsApp message timeline.' });
+  }
+});
+
+app.get('/api/whatsapp/coexistence/contacts', requireAnyAuthenticatedSession, async (req, res) => {
+  const target = resolveCoexistenceTenant(req);
+  const limit = Math.max(1, Math.min(200, Number(req.query?.limit) || 50));
+  if (!getFirebaseServiceAccount()) {
+    return res.json({ ok: true, serverStorageReady: false, contacts: [] });
+  }
+  try {
+    const rows = await firestoreRunSingleFieldQuery('whatsappContacts', 'tenantSlug', target.tenantSlug, limit);
+    rows.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+    const contacts = rows.map((c) => ({
+      id: c.docId,
+      waId: c.waId || '',
+      fullName: c.fullName || '',
+      action: c.action || 'upsert',
+      sourceField: c.sourceField || 'smb_app_state_sync',
+      updatedAt: c.updatedAt || ''
+    }));
+    return res.json({ ok: true, serverStorageReady: true, contacts });
+  } catch (err) {
+    console.error('Coexistence contacts read error:', err && err.message ? err.message : err);
+    return res.status(502).json({ error: 'Unable to fetch synced WhatsApp contacts.' });
+  }
+});
+
+// Safe CRM-side unlink only: marks status disconnected and removes stored encrypted token
+// without altering, deregistering, or disconnecting the mobile WhatsApp Business App.
+app.post('/api/whatsapp/coexistence/disconnect', requireTenantAdminOrSuper, async (req, res) => {
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'FIREBASE_SERVICE_ACCOUNT_JSON is required to disconnect stored credentials.' });
+  }
+  const target = resolveCoexistenceTenant(req);
+  try {
+    const existing = await firestoreGetDoc(`whatsappAccounts/${encodeURIComponent(target.tenantSlug)}`);
+    if (!existing) {
+      return res.json({ ok: true, disconnected: true, alreadyUnlinked: true });
+    }
+    const nowIso = new Date().toISOString();
+    await firestorePatchFields(
+      `whatsappAccounts/${encodeURIComponent(target.tenantSlug)}`,
+      toFirestoreFields({ status: 'disconnected', disconnectedAt: nowIso, updatedAt: nowIso }),
+      ['encryptedAccessToken']
+    );
+    if (existing.phoneNumberId) {
+      waPhoneTenantCache.delete(String(existing.phoneNumberId));
+    }
+    return res.json({ ok: true, disconnected: true, tenantSlug: target.tenantSlug, disconnectedAt: nowIso });
+  } catch (err) {
+    console.error('Coexistence disconnect error:', err && err.message ? err.message : err);
+    return res.status(502).json({ error: 'Failed to unlink WhatsApp Coexistence credentials.' });
+  }
 });
 
 // Server-side OCR document verification using @google/genai Interactions API
@@ -988,84 +1655,6 @@ app.post('/api/ocr/verify-document', express.json({ limit: '16mb' }), requirePro
   }
 });
 
-// Meta WhatsApp Cloud API webhook verification and event receiver.
-app.get('/api/webhooks/whatsapp', (req, res) => {
-  const mode = String(req.query['hub.mode'] || '');
-  const token = String(req.query['hub.verify_token'] || '');
-  const challenge = String(req.query['hub.challenge'] || '');
-  const expectedToken = getWhatsAppWebhookVerifyToken();
-
-  if (mode === 'subscribe' && expectedToken && token && timingSafeMatch(token, expectedToken)) {
-    return res.status(200).type('text/plain').send(challenge);
-  }
-  return res.sendStatus(403);
-});
-
-app.post('/api/webhooks/whatsapp', async (req, res) => {
-  const appSecret = getMetaAppSecret();
-  if (!appSecret) {
-    return res.status(503).json({ error: 'META_APP_SECRET is not configured on the CRM API.' });
-  }
-
-  const signatureHeader = String(req.headers['x-hub-signature-256'] || '');
-  const suppliedSignature = signatureHeader.replace(/^sha256=/i, '').trim();
-  const rawBody = Buffer.isBuffer(req.rawBody) ? req.rawBody : Buffer.from('');
-  const expectedSignature = crypto.createHmac('sha256', appSecret).update(rawBody).digest('hex');
-  if (!suppliedSignature || !timingSafeMatch(suppliedSignature, expectedSignature)) {
-    return res.status(401).json({ error: 'Invalid Meta webhook signature.' });
-  }
-
-  const body = req.body || {};
-  if (body.object !== 'whatsapp_business_account') {
-    return res.status(404).json({ error: 'Unsupported webhook object.' });
-  }
-
-  let saved = 0;
-  let duplicates = 0;
-  try {
-    for (const entry of (Array.isArray(body.entry) ? body.entry : [])) {
-      for (const change of (Array.isArray(entry?.changes) ? entry.changes : [])) {
-        const value = change?.value || {};
-        const phoneNumberId = String(value?.metadata?.phone_number_id || '');
-        for (const message of (Array.isArray(value.messages) ? value.messages : [])) {
-          const event = {
-            eventType: 'message',
-            phoneNumberId,
-            messageId: String(message?.id || ''),
-            from: String(message?.from || ''),
-            status: '',
-            messageType: String(message?.type || ''),
-            text: String(message?.text?.body || message?.button?.text || message?.interactive?.button_reply?.title || ''),
-            timestamp: String(message?.timestamp || ''),
-            payload: message
-          };
-          const result = await persistWhatsAppWebhookEvent(event);
-          if (result.duplicate) duplicates++; else saved++;
-        }
-        for (const status of (Array.isArray(value.statuses) ? value.statuses : [])) {
-          const event = {
-            eventType: 'status',
-            phoneNumberId,
-            messageId: String(status?.id || ''),
-            from: String(status?.recipient_id || ''),
-            status: String(status?.status || ''),
-            messageType: '',
-            text: '',
-            timestamp: String(status?.timestamp || ''),
-            payload: status
-          };
-          const result = await persistWhatsAppWebhookEvent(event);
-          if (result.duplicate) duplicates++; else saved++;
-        }
-      }
-    }
-    return res.status(200).json({ ok: true, saved, duplicates });
-  } catch (error) {
-    console.error('WhatsApp webhook persistence error:', error?.message || error);
-    return res.status(500).json({ error: 'WhatsApp webhook event could not be stored. Meta may retry delivery.' });
-  }
-});
-
 // Server-side WhatsApp Business Cloud API sender
 app.post('/api/whatsapp/send', requireProtectedOrFallback, async (req, res) => {
   if (isRateLimited(req, 'wa-send', 30, 10 * 60 * 1000)) {
@@ -1078,14 +1667,16 @@ app.post('/api/whatsapp/send', requireProtectedOrFallback, async (req, res) => {
     return res.status(400).json({ error: 'Valid 10-digit Indian mobile number and message are required.' });
   }
   const fallbackUrl = `https://wa.me/${normalized}?text=${encodeURIComponent(message)}`;
-  if (!getWhatsAppConfig().configured) {
+  const activeTenantId = req.authSession?.tenantId || '';
+  const hasTenantCreds = Boolean(activeTenantId && activeTenantId !== '*' && getFirebaseServiceAccount() && getMetaCoexistenceConfig().tokenEncryptionConfigured);
+  if (!getWhatsAppConfig().configured && !hasTenantCreds) {
     return res.status(503).json({
       error: 'WhatsApp Business Cloud API secrets are not set yet. Use the direct WhatsApp link below or add WHATSAPP_ACCESS_TOKEN and WHATSAPP_PHONE_NUMBER_ID in Settings → Secrets.',
       fallbackUrl
     });
   }
   try {
-    const sent = await sendMetaWhatsAppText(to, message);
+    const sent = await sendMetaWhatsAppText(to, message, activeTenantId);
     return res.json({ ok: true, ...sent });
   } catch (err) {
     return res.status(err.status || 502).json({ error: err.message, fallbackUrl });
@@ -1419,6 +2010,11 @@ app.use((err, _req, res, _next) => {
 
 app.listen(PORT, HOST, () => {
   console.log(`Heritage Auto Finance CRM running at http://${HOST}:${PORT}`);
+  const sa = getFirebaseServiceAccount();
+  const envProj = String(process.env.FIREBASE_PROJECT_ID || '').trim();
+  if (sa && envProj && sa.project_id && sa.project_id !== envProj) {
+    console.warn(`FIREBASE_PROJECT_ID (${envProj}) differs from service account project_id (${sa.project_id}). Verify staging vs production config.`);
+  }
   if (!getEnvAdminPassword()) {
     console.warn('ADMIN_MASTER_PASSWORD not set — first-run IT Admin setup will be shown at /admin/.');
   }

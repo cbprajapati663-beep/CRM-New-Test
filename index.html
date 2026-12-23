@@ -9,7 +9,7 @@
     <link rel="manifest" href="manifest.json">
     <meta name="theme-color" content="#0b1728">
     <link rel="stylesheet" href="assets/css/styles.css?v=responsive-audit-20261026-1">
-    <link rel="stylesheet" href="assets/css/upgrades.css?v=20261221-1">
+    <link rel="stylesheet" href="assets/css/upgrades.css?v=20261222-1">
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-app-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-firestore-compat.js"></script>
     <script src="https://www.gstatic.com/firebasejs/9.23.0/firebase-storage-compat.js"></script>
@@ -495,6 +495,32 @@
                 <div id="cibilResultArea"></div>
                 <h4 style="margin:14px 0 6px;font-size:.82rem;color:#cbd5e1;">🔗 Signed Lender Webhook Events</h4>
                 <div id="autoWebhookEvents" class="haf-preview-box">Endpoint: POST /api/webhooks/lender-status</div>
+            </div>
+
+            <div id="waCoexCard" class="haf-section-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                    <h3 style="margin:0;">📱 WhatsApp Business App Coexistence (v4)</h3>
+                    <span id="waCoexBadge" class="haf-pill warn">Not Configured</span>
+                </div>
+                <div style="font-size:.76rem;color:#94a3b8;margin-bottom:10px;">Keep your existing WhatsApp Business App active on your mobile while linking the same number to Heritage CRM via Meta Embedded Signup v4.</div>
+                <div id="waCoexDetails" class="haf-ocr-grid" style="margin-bottom:10px;"></div>
+                <div class="haf-btn-row">
+                    <button type="button" class="btn-action" style="background:#16a34a;color:#fff;font-weight:800;" onclick="launchWhatsAppCoexistenceSignup()">🔗 Connect Existing WhatsApp App</button>
+                    <button type="button" class="btn-action" style="background:#0284c7;color:#fff;font-weight:700;" onclick="triggerWhatsAppCoexistenceSync()">🔄 Sync Contacts &amp; History</button>
+                    <button type="button" class="btn-action" onclick="refreshWhatsAppCoexistenceStatus()">↻ Refresh Status</button>
+                    <button type="button" class="btn-action" style="background:#374151;color:#f3f4f6;" onclick="unlinkWhatsAppCoexistence()">🔌 Unlink CRM Token</button>
+                </div>
+                <div id="waCoexStatusMsg" class="haf-status-msg" role="status" aria-live="polite"></div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin:12px 0 6px;">
+                    <h4 style="margin:0;font-size:.82rem;color:#cbd5e1;">💬 Synced Messages &amp; Mobile App Echoes</h4>
+                    <button type="button" class="btn-quick" onclick="refreshWhatsAppCoexistenceMessages()">↻ Load Messages</button>
+                </div>
+                <div id="waCoexTimeline" class="haf-wa-timeline">Webhook endpoint: /api/webhooks/whatsapp (X-Hub-Signature-256 verified)</div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin:12px 0 6px;">
+                    <h4 style="margin:0;font-size:.82rem;color:#cbd5e1;">👥 Synced WhatsApp Contacts</h4>
+                    <button type="button" class="btn-quick" onclick="refreshWhatsAppCoexistenceContacts()">↻ Load Contacts</button>
+                </div>
+                <div id="waCoexContacts" class="haf-wa-timeline" style="max-height:140px;">No synced WhatsApp contacts yet.</div>
             </div>
         </div>
     </div>
@@ -1840,7 +1866,8 @@
 <script src="assets/js/runtime-config.js?v=20261221-1"></script>
 <script src="assets/js/app.js?v=20261221-3"></script>
 <script src="assets/js/crm-upgrades.js?v=20261221-1"></script>
-<script src="assets/js/next-level.js?v=20261221-3"></script>
+<script src="assets/js/whatsapp-coexistence.js?v=20261222-1"></script>
+<script src="assets/js/next-level.js?v=20261222-1"></script>
 <script>
   // Keep the public CRM URL client-only; expose the IT Admin login only at /admin/.
   (function () {

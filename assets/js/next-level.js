@@ -353,13 +353,14 @@
             { label: 'Storage Path', ok: !!fbUser, text: 'customer-documents/' + tenantSlug + '/' },
             { label: 'Gemini OCR API', ok: !!serverStatus.geminiOcrConfigured, text: serverStatus.geminiOcrConfigured ? 'Active (Server Key)' : 'Needs GEMINI_API_KEY' },
             { label: 'WhatsApp Cloud API', ok: !!serverStatus.whatsappCloudConfigured, text: serverStatus.whatsappCloudConfigured ? 'Connected' : 'Needs Meta Secrets' },
+            { label: 'WA Coexistence', ok: !!serverStatus.metaCoexistenceConfigured, badge: serverStatus.metaCoexistenceConfigured ? 'Ready' : 'Not Configured', text: serverStatus.metaCoexistenceConfigured ? 'Staging Ready (Embedded Signup v4)' : 'Not Configured (Render Staging only)' },
             { label: 'Lender Webhooks', ok: !!serverStatus.webhookSecretConfigured, text: serverStatus.webhookSecretConfigured ? ('Active · ' + (serverStatus.recentWebhookCount || 0) + ' events') : 'Needs LENDER_WEBHOOK_SECRET' },
             { label: '9 AM Cron Secret', ok: !!serverStatus.cronSecretConfigured, text: serverStatus.cronSecretConfigured ? 'Configured' : 'Optional / Admin Auth' }
         ];
         cards.forEach(c => {
             const card = el('div', { className: 'haf-kpi-card' });
             card.appendChild(el('span', { className: 'haf-kpi-label' }, c.label));
-            card.appendChild(el('span', { className: 'haf-pill ' + (c.ok ? 'ok' : 'warn'), style: 'align-self:flex-start;margin:4px 0;' }, c.ok ? 'Ready' : 'Setup Needed'));
+            card.appendChild(el('span', { className: 'haf-pill ' + (c.ok ? 'ok' : 'warn'), style: 'align-self:flex-start;margin:4px 0;' }, c.badge || (c.ok ? 'Ready' : 'Setup Needed')));
             card.appendChild(el('span', { className: 'haf-kpi-sub', style: 'overflow-wrap:anywhere;' }, c.text));
             grid.appendChild(card);
         });
@@ -613,6 +614,11 @@
         refreshIntegrationsStatus();
         populateOcrLeadSelect();
         refreshWebhookEvents();
+        if (window.hafWaCoexistence) {
+            if (typeof window.hafWaCoexistence.refreshStatus === 'function') window.hafWaCoexistence.refreshStatus();
+            if (typeof window.hafWaCoexistence.refreshMessages === 'function') window.hafWaCoexistence.refreshMessages();
+            if (typeof window.hafWaCoexistence.refreshContacts === 'function') window.hafWaCoexistence.refreshContacts();
+        }
     }
 
     window.refreshAutomationHub = renderAutomationHub;

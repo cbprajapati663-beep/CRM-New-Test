@@ -111,6 +111,31 @@ service cloud.firestore {
       allow write: if false; // Server/Cloud Function only
     }
 
+    // WhatsApp Business App Coexistence collections (strictly server-proxied on Spark plan)
+    match /whatsappAccounts/{accountId} {
+      allow read, write: if false; // Contains encrypted per-tenant Meta tokens
+    }
+
+    match /whatsappOnboardingSessions/{sessionId} {
+      allow read, write: if false;
+    }
+
+    match /whatsappWebhookEvents/{eventId} {
+      allow read, write: if false;
+    }
+
+    match /whatsappIdempotency/{keyId} {
+      allow read, write: if false;
+    }
+
+    match /whatsappMessages/{messageId} {
+      allow read, write: if false;
+    }
+
+    match /whatsappContacts/{contactId} {
+      allow read, write: if false;
+    }
+
     match /{document=**} {
       allow read, write: if false;
     }

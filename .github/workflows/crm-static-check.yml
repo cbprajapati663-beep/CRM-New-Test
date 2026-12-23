@@ -22,9 +22,11 @@ jobs:
       - name: Validate JavaScript syntax
         run: |
           node --check server.js
+          node --check server/whatsapp-coexistence.js
           node --check assets/js/runtime-config.js
           node --check assets/js/app.js
           node --check assets/js/crm-upgrades.js
+          node --check assets/js/whatsapp-coexistence.js
           node --check assets/js/next-level.js
           node --check assets/js/login-page.js
       - name: Check navigation markup and cache version

@@ -575,3 +575,45 @@
     gap: 16px;
 }
 
+/* WhatsApp Business App Coexistence Timeline */
+.haf-wa-timeline {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    max-height: 240px;
+    overflow: auto;
+    background: #090d16;
+    border: 1px dashed #334155;
+    border-radius: 8px;
+    padding: 10px;
+    font-size: 0.8rem;
+    color: #cbd5e1;
+}
+
+.haf-wa-msg-row {
+    padding: 8px 10px;
+    border-radius: 8px;
+    border: 1px solid #1e2433;
+    background: #101522;
+}
+
+.haf-wa-msg-row.outbound {
+    border-left: 3px solid #10b981;
+}
+
+.haf-wa-msg-row.inbound {
+    border-left: 3px solid #38bdf8;
+}
+
+.haf-wa-msg-meta {
+    font-size: 0.68rem;
+    color: #94a3b8;
+    margin-bottom: 3px;
+}
+
+.haf-wa-msg-body {
+    font-size: 0.8rem;
+    color: #f3f4f6;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+}

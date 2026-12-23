@@ -1,0 +1,31 @@
+// MERGE-ONLY SNIPPET — DO NOT overwrite staging firebase/firestore.rules blindly.
+// Paste these 6 server-only match blocks immediately BEFORE the final catch-all:
+//   match /{document=**} {
+//     allow read, write: if false;
+//   }
+// Keep ALL existing staging rules above untouched.
+
+    // WhatsApp Business App Coexistence collections (strictly server-proxied on Spark plan)
+    match /whatsappAccounts/{accountId} {
+      allow read, write: if false; // Contains encrypted per-tenant Meta tokens
+    }
+
+    match /whatsappOnboardingSessions/{sessionId} {
+      allow read, write: if false;
+    }
+
+    match /whatsappWebhookEvents/{eventId} {
+      allow read, write: if false;
+    }
+
+    match /whatsappIdempotency/{keyId} {
+      allow read, write: if false;
+    }
+
+    match /whatsappMessages/{messageId} {
+      allow read, write: if false;
+    }
+
+    match /whatsappContacts/{contactId} {
+      allow read, write: if false;
+    }
