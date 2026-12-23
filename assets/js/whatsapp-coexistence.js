@@ -436,10 +436,111 @@
         }
     };
 
+    function isSecureExchangeEndpoint() {
+        var endpoint = '/api/whatsapp/coexistence/exchange';
+        var resolved = typeof window.hafApiUrl === 'function' ? window.hafApiUrl(endpoint) : endpoint;
+        try {
+            var base = (typeof location !== 'undefined' && location.href) ? location.href : 'https://localhost';
+            var parsed = new URL(resolved, base);
+            if (parsed.protocol === 'https:') return true;
+            var host = String(parsed.hostname || '').toLowerCase();
+            return parsed.protocol === 'http:' && (host === 'localhost' || host === '127.0.0.1');
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function clearManualFieldValues(includeIds) {
+        var codeEl = document.getElementById('waCoexManualCode');
+        if (codeEl) codeEl.value = '';
+        if (includeIds) {
+            ['waCoexManualWabaId', 'waCoexManualPhoneNumberId', 'waCoexManualBusinessId'].forEach(function (id) {
+                var node = document.getElementById(id);
+                if (node) node.value = '';
+            });
+        }
+    }
+
+    window.clearWhatsAppCoexistenceManualCode = function () {
+        clearManualFieldValues(true);
+        setStatus('info', 'Temporary code input cleared.');
+    };
+
+    window.submitWhatsAppCoexistenceManualCode = async function () {
+        if (!getAuthToken()) {
+            setStatus('err', 'Pehle IT Admin (/admin/) ya Tenant Admin account se login karein.');
+            return;
+        }
+        if (exchangeInFlight) {
+            setStatus('info', 'A secure code exchange is already in progress. Please wait...');
+            return;
+        }
+        if (!isSecureExchangeEndpoint()) {
+            clearManualFieldValues(false);
+            setStatus('err', 'Refused: ES Response Code can only be sent over HTTPS (or localhost preview).');
+            return;
+        }
+        var codeEl = document.getElementById('waCoexManualCode');
+        var wabaEl = document.getElementById('waCoexManualWabaId');
+        var phoneEl = document.getElementById('waCoexManualPhoneNumberId');
+        var bizEl = document.getElementById('waCoexManualBusinessId');
+        var submitBtn = document.getElementById('waCoexManualSubmitBtn');
+
+        var code = codeEl ? String(codeEl.value || '').trim() : '';
+        var wabaId = wabaEl ? String(wabaEl.value || '').replace(/\D/g, '') : '';
+        var phoneNumberId = phoneEl ? String(phoneEl.value || '').replace(/\D/g, '') : '';
+        var businessId = bizEl ? String(bizEl.value || '').replace(/\D/g, '') : '';
+
+        if (!code || !wabaId || !phoneNumberId) {
+            setStatus('err', 'ES Response Code, WABA ID, and Phone Number ID are required.');
+            return;
+        }
+
+        // Clear the sensitive authorization code from the DOM immediately before network transmission.
+        clearManualFieldValues(false);
+        exchangeInFlight = true;
+        if (submitBtn) submitBtn.disabled = true;
+        setStatus('info', 'Exchanging authorization code securely on backend...');
+
+        try {
+            var resp = await apiFetch('/api/whatsapp/coexistence/exchange', {
+                method: 'POST',
+                headers: authHeaders(),
+                body: JSON.stringify({
+                    code: code,
+                    wabaId: wabaId,
+                    phoneNumberId: phoneNumberId,
+                    businessId: businessId
+                })
+            });
+            var data = await resp.json().catch(function () { return {}; });
+            code = '';
+            if (!resp.ok) {
+                setStatus('err', data.error || 'Secure token exchange failed.');
+                return;
+            }
+            clearManualFieldValues(true);
+            var detailsEl = document.getElementById('waCoexManualDetails');
+            if (detailsEl) detailsEl.open = false;
+            setStatus('ok', 'Coexistence connected! Click "Sync Contacts & History" right away (Meta 7-day window).');
+            window.refreshWhatsAppCoexistenceStatus();
+        } catch (err) {
+            code = '';
+            setStatus('err', String(err && err.message || 'Secure token exchange request failed.'));
+        } finally {
+            code = '';
+            exchangeInFlight = false;
+            if (submitBtn) submitBtn.disabled = false;
+        }
+    };
+
     window.hafWaCoexistence = {
         isTrustedMetaOrigin: isTrustedMetaOrigin,
+        isSecureExchangeEndpoint: isSecureExchangeEndpoint,
         refreshStatus: window.refreshWhatsAppCoexistenceStatus,
         refreshMessages: window.refreshWhatsAppCoexistenceMessages,
-        refreshContacts: window.refreshWhatsAppCoexistenceContacts
+        refreshContacts: window.refreshWhatsAppCoexistenceContacts,
+        submitManualCode: window.submitWhatsAppCoexistenceManualCode,
+        clearManualCode: window.clearWhatsAppCoexistenceManualCode
     };
 })();

@@ -596,6 +596,32 @@
                     <button type="button" class="btn-action" style="background:#374151;color:#f3f4f6;" onclick="unlinkWhatsAppCoexistence()">🔌 Unlink CRM Token</button>
                 </div>
                 <div id="waCoexStatusMsg" class="haf-status-msg" role="status" aria-live="polite"></div>
+                <details id="waCoexManualDetails" style="margin-top:10px;border:1px solid #334155;border-radius:8px;padding:8px 10px;background:#0f172a;">
+                    <summary style="cursor:pointer;font-size:.78rem;font-weight:700;color:#cbd5e1;">🔐 Enter Embedded Signup Response Code Locally (Temporary)</summary>
+                    <div style="font-size:.72rem;color:#94a3b8;margin:8px 0 10px;">Sent directly over HTTPS to <code>POST /api/whatsapp/coexistence/exchange</code> using your admin session. The code is masked, never saved in browser storage, never logged, and cleared immediately on submit.</div>
+                    <div class="haf-ocr-grid" style="margin-bottom:10px;">
+                        <label style="display:flex;flex-direction:column;gap:4px;font-size:.72rem;color:#cbd5e1;grid-column:1 / -1;">
+                            <span>ES Response Code (masked)</span>
+                            <input id="waCoexManualCode" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" data-lpignore="true" data-form-type="other" placeholder="Paste short-lived authorization code" style="width:100%;padding:7px 9px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-size:.78rem;">
+                        </label>
+                        <label style="display:flex;flex-direction:column;gap:4px;font-size:.72rem;color:#cbd5e1;">
+                            <span>WABA ID (required)</span>
+                            <input id="waCoexManualWabaId" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" autocapitalize="off" data-lpignore="true" placeholder="e.g. 123456789012345" style="width:100%;padding:7px 9px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-size:.78rem;">
+                        </label>
+                        <label style="display:flex;flex-direction:column;gap:4px;font-size:.72rem;color:#cbd5e1;">
+                            <span>Phone Number ID (required)</span>
+                            <input id="waCoexManualPhoneNumberId" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" autocapitalize="off" data-lpignore="true" placeholder="e.g. 123456789012345" style="width:100%;padding:7px 9px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-size:.78rem;">
+                        </label>
+                        <label style="display:flex;flex-direction:column;gap:4px;font-size:.72rem;color:#cbd5e1;">
+                            <span>Business ID (optional)</span>
+                            <input id="waCoexManualBusinessId" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" autocapitalize="off" data-lpignore="true" placeholder="Optional Portfolio ID" style="width:100%;padding:7px 9px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-size:.78rem;">
+                        </label>
+                    </div>
+                    <div class="haf-btn-row">
+                        <button id="waCoexManualSubmitBtn" type="button" class="btn-action" style="background:#16a34a;color:#fff;font-weight:800;" onclick="submitWhatsAppCoexistenceManualCode()">Exchange Code Securely</button>
+                        <button type="button" class="btn-action" onclick="clearWhatsAppCoexistenceManualCode()">Clear</button>
+                    </div>
+                </details>
                 <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin:12px 0 6px;">
                     <h4 style="margin:0;font-size:.82rem;color:#cbd5e1;">💬 Synced Messages &amp; Mobile App Echoes</h4>
                     <button type="button" class="btn-quick" onclick="refreshWhatsAppCoexistenceMessages()">↻ Load Messages</button>
@@ -2069,7 +2095,7 @@
 <script src="assets/js/runtime-config.js?v=20261221-1"></script>
 <script src="assets/js/app.js?v=20261221-3"></script>
 <script src="assets/js/crm-upgrades.js?v=20261223-5"></script>
-<script src="assets/js/whatsapp-coexistence.js?v=20261222-1"></script>
+<script src="assets/js/whatsapp-coexistence.js?v=20261223-1"></script>
 <script src="assets/js/next-level.js?v=20261223-3"></script>
 <script src="assets/js/home-loan.js?v=20261223-5"></script>
 <script src="assets/js/insurance.js?v=20261223-1"></script>
