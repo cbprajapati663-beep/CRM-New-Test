@@ -58,6 +58,21 @@ const {
   canDeleteInsuranceRecord,
   generateId: generateInsuranceId
 } = require('./server/insurance');
+const {
+  getMetaLeadAdsConfig,
+  verifyMetaLeadSignature,
+  verifyMetaLeadChallenge,
+  safeErrorMessage: metaLeadSafeError,
+  digitsOnly: metaDigitsOnly,
+  extractLeadgenEvents,
+  mapMetaLeadToCrmLead,
+  findDuplicateCrmLead,
+  fetchMetaLeadDetails,
+  fetchMetaPageInfo,
+  fetchMetaPageLeadForms,
+  fetchMetaFormLeads,
+  buildLeadDocId: buildMetaLeadDocId
+} = require('./server/meta-lead-ads');
 
 const app = express();
 const PORT = Number(process.env.PORT) || 3000;
@@ -170,10 +185,60 @@ app.post(
   }
 );
 
+// Mount Meta Facebook & Instagram Lead Ads webhook BEFORE global express.json()
+// so X-Hub-Signature-256 HMAC verification runs against exact unmodified raw bytes.
+app.get('/api/webhooks/meta-leads', (req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  const cfg = getMetaLeadAdsConfig();
+  const check = verifyMetaLeadChallenge(req.query, cfg.verifyToken);
+  if (!check.ok) {
+    return res.status(check.status).json({ error: check.error });
+  }
+  return res.status(200).type('text/plain').send(check.challenge);
+});
+
+app.post(
+  '/api/webhooks/meta-leads',
+  express.raw({ type: 'application/json', limit: '2mb' }),
+  async (req, res) => {
+    res.setHeader('Cache-Control', 'no-store');
+    if (isRateLimited(req, 'meta-leads-webhook', 180, 10 * 60 * 1000)) {
+      return res.status(429).json({ error: 'Too many Meta Lead Ads webhook requests.' });
+    }
+    const cfg = getMetaLeadAdsConfig();
+    if (!cfg.appSecret) {
+      return res.status(503).json({ error: 'META_APP_SECRET is not configured on the CRM API.' });
+    }
+    const rawBody = Buffer.isBuffer(req.body) ? req.body : Buffer.alloc(0);
+    const signatureHeader = req.headers['x-hub-signature-256'];
+    if (!verifyMetaLeadSignature(rawBody, signatureHeader, cfg.appSecret)) {
+      return res.status(401).json({ error: 'Invalid Meta Lead Ads webhook signature.' });
+    }
+    let body;
+    try {
+      body = JSON.parse(rawBody.toString('utf8'));
+    } catch {
+      return res.status(400).json({ error: 'Malformed JSON webhook body.' });
+    }
+    const parsed = extractLeadgenEvents(body);
+    if (!parsed.validObject) {
+      return res.status(404).json({ error: 'Unsupported webhook object. Expected "page" or "instagram".' });
+    }
+    try {
+      const result = await processMetaLeadWebhookEvents(parsed.events, cfg);
+      return res.status(200).json({ ok: true, object: parsed.objectType, ignoredFields: parsed.ignoredFields, ...result });
+    } catch (err) {
+      console.error('Meta Lead Ads webhook error:', metaLeadSafeError(err));
+      return res.status(500).json({ error: 'Meta lead webhook could not be processed. Meta may retry delivery.' });
+    }
+  }
+);
+
 app.use((err, req, res, next) => {
-  if (req.path === '/api/webhooks/whatsapp') {
+  if (req.path === '/api/webhooks/whatsapp' || req.path === '/api/webhooks/meta-leads') {
     if (err && err.type === 'entity.too.large') {
-      return res.status(413).json({ error: 'Webhook payload exceeds 10 MB limit.' });
+      const limitLabel = req.path === '/api/webhooks/meta-leads' ? '2 MB' : '10 MB';
+      return res.status(413).json({ error: `Webhook payload exceeds ${limitLabel} limit.` });
     }
     if (err && err.type === 'entity.parse.failed') {
       return res.status(400).json({ error: 'Malformed webhook body.' });
@@ -1186,11 +1251,12 @@ app.post('/api/auth/login', async (req, res) => {
     return res.status(400).json({ error: 'Login ID and password are required.' });
   }
   try {
-    // 1. Check tenant account first (exact legacy compatibility)
-    const tenants = await firestoreRunSingleFieldQuery('tenants', 'tenantId', loginId, 1);
+    // 1. Check tenant account first (sort newest updatedAt first so duplicate legacy docs never block login)
+    const tenants = await firestoreRunSingleFieldQuery('tenants', 'tenantId', loginId, 5);
     if (tenants.length > 0) {
-      const tenant = tenants[0];
-      if (!verifyLegacyOrHashedPasswordServer(password, tenant)) {
+      tenants.sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+      const tenant = tenants.find((row) => verifyLegacyOrHashedPasswordServer(password, row)) || null;
+      if (!tenant) {
         return res.status(401).json({ error: 'Invalid Login ID or password.', code: 'INVALID_CREDENTIALS' });
       }
       const daysLeft = getLicenseDaysRemainingServer(tenant);
@@ -1726,6 +1792,577 @@ app.post('/api/whatsapp/coexistence/disconnect', requireTenantAdminOrSuper, asyn
   } catch (err) {
     console.error('Coexistence disconnect error:', err && err.message ? err.message : err);
     return res.status(502).json({ error: 'Failed to unlink WhatsApp Coexistence credentials.' });
+  }
+});
+
+// --- Facebook & Instagram Lead Ads (isolated from WhatsApp Coexistence & email alerts) ---
+const metaLeadIdempotencyCache = new Set();
+const META_LEAD_CACHE_MAX = 2000;
+const metaLeadPreviewEvents = []; // Bounded in-memory audit log for safe preview mode
+
+function rememberMetaLeadKey(key) {
+  if (metaLeadIdempotencyCache.has(key)) return false;
+  metaLeadIdempotencyCache.add(key);
+  if (metaLeadIdempotencyCache.size > META_LEAD_CACHE_MAX) {
+    const first = metaLeadIdempotencyCache.values().next().value;
+    metaLeadIdempotencyCache.delete(first);
+  }
+  return true;
+}
+
+async function claimMetaLeadIdempotency(key, meta) {
+  if (metaLeadIdempotencyCache.has(key)) return false;
+  if (!getFirebaseServiceAccount()) return rememberMetaLeadKey(key);
+  const res = await firestoreCreateDocIfAbsent('metaLeadIdempotency', key, {
+    key,
+    metaLeadId: String(meta?.leadgenId || ''),
+    pageId: String(meta?.pageId || ''),
+    platform: String(meta?.platform || ''),
+    createdAt: new Date().toISOString()
+  });
+  rememberMetaLeadKey(key);
+  return res.created;
+}
+
+function recordPreviewMetaLeadEvent(ev) {
+  metaLeadPreviewEvents.unshift(ev);
+  if (metaLeadPreviewEvents.length > 50) metaLeadPreviewEvents.length = 50;
+}
+
+async function resolveMetaLeadAccountByPageId(pageId, fallbackTenantId) {
+  const cleanPageId = metaDigitsOnly(pageId);
+  if (getFirebaseServiceAccount() && cleanPageId) {
+    const rows = await firestoreRunSingleFieldQuery('metaLeadAccounts', 'pageId', cleanPageId, 1);
+    if (rows.length > 0 && rows[0].tenantId && rows[0].status !== 'disconnected') {
+      return rows[0];
+    }
+  }
+  const tenantId = String(fallbackTenantId || '').trim().toLowerCase();
+  if (!tenantId) return null;
+  const tenantSlug = toTenantSlugServer(tenantId);
+  if (getFirebaseServiceAccount()) {
+    const doc = await firestoreGetDoc(`metaLeadAccounts/${encodeURIComponent(tenantSlug)}`);
+    if (doc && doc.status !== 'disconnected') return doc;
+  }
+  return { tenantId, tenantSlug, pageId: cleanPageId, status: 'env_fallback' };
+}
+
+function resolveMetaLeadPageToken(account, cfg) {
+  if (account && account.encryptedPageAccessToken && cfg.tokenEncryptionConfigured) {
+    try {
+      return decryptToken(account.encryptedPageAccessToken, cfg.tokenEncryptionKey);
+    } catch (err) {
+      console.error('Failed to decrypt Meta Lead Ads page token:', metaLeadSafeError(err));
+    }
+  }
+  return cfg.pageAccessToken || '';
+}
+
+async function persistMetaLeadEvent(eventRecord) {
+  const docId = sanitizeDocId(`mle_${buildEventIdempotencyKey(`${eventRecord.tenantSlug}:${eventRecord.metaLeadId || ''}:${eventRecord.outcome}:${eventRecord.receivedAt}`).slice(0, 32)}`);
+  if (!getFirebaseServiceAccount()) {
+    recordPreviewMetaLeadEvent({ docId, ...eventRecord });
+    return docId;
+  }
+  await firestoreUpsertDoc('metaLeadEvents', docId, eventRecord);
+  return docId;
+}
+
+async function ingestSingleMetaLead({ graphLead, eventMeta, tenantId, tenantSlug, sourceKind }) {
+  const mapped = mapMetaLeadToCrmLead(graphLead, eventMeta, tenantId);
+  const nowIso = new Date().toISOString();
+  const baseEvent = {
+    tenantId,
+    tenantSlug,
+    metaLeadId: mapped.metaLeadId,
+    metaFormId: mapped.metaFormId,
+    metaPageId: mapped.metaPageId,
+    platform: mapped.metaPlatform,
+    source: mapped.source,
+    sourceKind: sourceKind || 'webhook',
+    customerName: mapped.name,
+    mobile: mapped.mobile,
+    receivedAt: nowIso
+  };
+
+  if (!getFirebaseServiceAccount()) {
+    await persistMetaLeadEvent({
+      ...baseEvent,
+      outcome: 'preview_accepted',
+      message: `Preview mode: mapped ${mapped.source} lead for ${mapped.name} (Firestore not configured).`
+    });
+    return { outcome: 'preview_accepted', lead: mapped };
+  }
+
+  // Strictly tenant-scoped duplicate check (metaLeadId first, then normalized mobile).
+  const existingLeads = await firestoreRunSingleFieldQuery('leads', 'tenantId', tenantId, 500);
+  const dup = findDuplicateCrmLead(existingLeads, mapped);
+  if (dup.duplicate) {
+    await persistMetaLeadEvent({
+      ...baseEvent,
+      outcome: 'duplicate_skipped',
+      matchedOn: dup.matchedOn,
+      existingLeadDocId: String(dup.existingLead?.docId || ''),
+      message: `Skipped duplicate ${mapped.source} lead (matched existing lead on ${dup.matchedOn}). Existing customer info preserved.`
+    });
+    return { outcome: 'duplicate_skipped', matchedOn: dup.matchedOn };
+  }
+
+  const docId = buildMetaLeadDocId(tenantSlug, mapped.metaLeadId);
+  await firestoreUpsertDoc('leads', docId, mapped);
+  await persistMetaLeadEvent({
+    ...baseEvent,
+    outcome: 'created',
+    leadDocId: docId,
+    message: `Created CRM lead "${mapped.name}" from ${mapped.source} Lead Ads.`
+  });
+  return { outcome: 'created', leadDocId: docId, source: mapped.source };
+}
+
+async function processMetaLeadWebhookEvents(events, cfg) {
+  let created = 0;
+  let duplicates = 0;
+  let errors = 0;
+  let previewAccepted = 0;
+  const nowIso = new Date().toISOString();
+
+  for (const ev of events) {
+    const claimed = await claimMetaLeadIdempotency(ev.idempotencyKey, ev);
+    if (!claimed) {
+      duplicates++;
+      continue;
+    }
+    const account = await resolveMetaLeadAccountByPageId(ev.pageId, cfg.defaultTenantId);
+    if (!account) {
+      errors++;
+      continue;
+    }
+    const tenantId = String(account.tenantId || cfg.defaultTenantId).trim().toLowerCase();
+    const tenantSlug = String(account.tenantSlug || toTenantSlugServer(tenantId));
+    const pageToken = resolveMetaLeadPageToken(account, cfg);
+
+    if (!pageToken) {
+      if (!getFirebaseServiceAccount()) {
+        await persistMetaLeadEvent({
+          tenantId,
+          tenantSlug,
+          metaLeadId: ev.leadgenId,
+          metaFormId: ev.formId,
+          metaPageId: ev.pageId,
+          platform: ev.platform,
+          source: ev.source,
+          sourceKind: 'webhook',
+          outcome: 'preview_accepted',
+          receivedAt: nowIso,
+          message: `Preview webhook accepted (${ev.source} leadgen_id=${ev.leadgenId}). Set Page Access Token to fetch lead fields.`
+        });
+        previewAccepted++;
+        continue;
+      }
+      const errMsg = 'Meta Page Access Token is not configured to fetch lead details.';
+      await persistMetaLeadEvent({
+        tenantId,
+        tenantSlug,
+        metaLeadId: ev.leadgenId,
+        metaFormId: ev.formId,
+        metaPageId: ev.pageId,
+        platform: ev.platform,
+        source: ev.source,
+        sourceKind: 'webhook',
+        outcome: 'error',
+        receivedAt: nowIso,
+        message: errMsg
+      });
+      if (getFirebaseServiceAccount()) {
+        await firestorePatchFields(
+          `metaLeadAccounts/${encodeURIComponent(tenantSlug)}`,
+          toFirestoreFields({ tenantId, tenantSlug, lastError: errMsg, lastErrorAt: nowIso, updatedAt: nowIso })
+        ).catch(() => {});
+      }
+      errors++;
+      continue;
+    }
+
+    try {
+      const graphLead = await fetchMetaLeadDetails({
+        leadgenId: ev.leadgenId,
+        accessToken: pageToken,
+        graphVersion: cfg.graphVersion
+      });
+      const res = await ingestSingleMetaLead({
+        graphLead,
+        eventMeta: ev,
+        tenantId,
+        tenantSlug,
+        sourceKind: 'webhook'
+      });
+      if (res.outcome === 'created') created++;
+      else if (res.outcome === 'duplicate_skipped') duplicates++;
+      else if (res.outcome === 'preview_accepted') previewAccepted++;
+
+      if (getFirebaseServiceAccount() && (res.outcome === 'created' || res.outcome === 'duplicate_skipped')) {
+        const acctPatch = {
+          tenantId,
+          tenantSlug,
+          lastSyncAt: nowIso,
+          lastError: '',
+          updatedAt: nowIso
+        };
+        if (res.outcome === 'created') {
+          acctPatch.liveLeadReceived = true;
+          acctPatch.lastWebhookLeadAt = nowIso;
+        }
+        await firestorePatchFields(
+          `metaLeadAccounts/${encodeURIComponent(tenantSlug)}`,
+          toFirestoreFields(acctPatch)
+        ).catch(() => {});
+      }
+    } catch (err) {
+      const safeErr = metaLeadSafeError(err);
+      await persistMetaLeadEvent({
+        tenantId,
+        tenantSlug,
+        metaLeadId: ev.leadgenId,
+        metaFormId: ev.formId,
+        metaPageId: ev.pageId,
+        platform: ev.platform,
+        source: ev.source,
+        sourceKind: 'webhook',
+        outcome: 'error',
+        receivedAt: nowIso,
+        message: safeErr
+      });
+      if (getFirebaseServiceAccount()) {
+        await firestorePatchFields(
+          `metaLeadAccounts/${encodeURIComponent(tenantSlug)}`,
+          toFirestoreFields({ tenantId, tenantSlug, lastError: safeErr, lastErrorAt: nowIso, updatedAt: nowIso })
+        ).catch(() => {});
+      }
+      errors++;
+    }
+  }
+  return { created, duplicates, errors, previewAccepted };
+}
+
+app.get('/api/meta-leads/status', requireAnyAuthenticatedSession, async (req, res) => {
+  const target = resolveCoexistenceTenant(req);
+  const cfg = getMetaLeadAdsConfig();
+  const basePayload = {
+    ok: true,
+    serverConfigured: cfg.configured,
+    webhookConfigured: cfg.webhookConfigured,
+    tokenEncryptionConfigured: cfg.tokenEncryptionConfigured,
+    envTokenConfigured: cfg.envTokenConfigured,
+    graphVersion: cfg.graphVersion,
+    callbackPath: '/api/webhooks/meta-leads',
+    tenantId: target.tenantId,
+    tenantSlug: target.tenantSlug
+  };
+  if (!getFirebaseServiceAccount()) {
+    return res.json({
+      ...basePayload,
+      serverStorageReady: false,
+      connected: false,
+      facebookConnected: Boolean(cfg.defaultPageId && cfg.envTokenConfigured),
+      instagramConnected: Boolean(cfg.defaultInstagramAccountId && cfg.envTokenConfigured),
+      status: cfg.configured ? 'env_ready' : 'not_configured',
+      pageId: cfg.defaultPageId,
+      pageName: '',
+      instagramAccountId: cfg.defaultInstagramAccountId,
+      instagramUsername: '',
+      forms: [],
+      lastSyncAt: null,
+      lastError: '',
+      lastErrorAt: null,
+      liveLeadReceived: false,
+      lastWebhookLeadAt: null,
+      syncedCount: 0,
+      duplicatesSkipped: 0,
+      errorCount: 0
+    });
+  }
+  try {
+    const doc = await firestoreGetDoc(`metaLeadAccounts/${encodeURIComponent(target.tenantSlug)}`);
+    const events = await firestoreRunSingleFieldQuery('metaLeadEvents', 'tenantSlug', target.tenantSlug, 200);
+    let syncedCount = 0;
+    let duplicatesSkipped = 0;
+    let errorCount = 0;
+    let liveLeadReceived = Boolean(doc?.liveLeadReceived);
+    let lastWebhookLeadAt = doc?.lastWebhookLeadAt || null;
+    for (const ev of events) {
+      if (ev.outcome === 'created') {
+        syncedCount++;
+        if (ev.sourceKind === 'webhook') {
+          liveLeadReceived = true;
+          if (!lastWebhookLeadAt || String(ev.receivedAt || '') > String(lastWebhookLeadAt)) {
+            lastWebhookLeadAt = ev.receivedAt;
+          }
+        }
+      } else if (ev.outcome === 'duplicate_skipped') duplicatesSkipped++;
+      else if (ev.outcome === 'error') errorCount++;
+    }
+    const pageId = String(doc?.pageId || cfg.defaultPageId || '');
+    const hasToken = Boolean(doc?.encryptedPageAccessToken || cfg.envTokenConfigured);
+    const connected = Boolean(doc && doc.status !== 'disconnected' && pageId && hasToken);
+    return res.json({
+      ...basePayload,
+      serverStorageReady: true,
+      connected,
+      facebookConnected: Boolean(connected && pageId),
+      instagramConnected: Boolean(connected && (doc?.instagramAccountId || cfg.defaultInstagramAccountId)),
+      status: String(doc?.status || (connected ? 'connected' : 'not_configured')),
+      pageId,
+      pageName: String(doc?.pageName || ''),
+      instagramAccountId: String(doc?.instagramAccountId || cfg.defaultInstagramAccountId || ''),
+      instagramUsername: String(doc?.instagramUsername || ''),
+      forms: Array.isArray(doc?.forms) ? doc.forms : [],
+      lastSyncAt: doc?.lastSyncAt || null,
+      lastError: String(doc?.lastError || ''),
+      lastErrorAt: doc?.lastErrorAt || null,
+      liveLeadReceived,
+      lastWebhookLeadAt,
+      syncedCount,
+      duplicatesSkipped,
+      errorCount
+    });
+  } catch (err) {
+    console.error('Meta Lead Ads status error:', metaLeadSafeError(err));
+    return res.status(502).json({ error: 'Unable to load Meta Lead Ads status.' });
+  }
+});
+
+app.post('/api/meta-leads/connect', requireTenantAdminOrSuper, async (req, res) => {
+  if (isRateLimited(req, 'meta-leads-connect', 15, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many Meta Lead Ads connection attempts.' });
+  }
+  const cfg = getMetaLeadAdsConfig();
+  const target = resolveCoexistenceTenant(req);
+  const pageId = metaDigitsOnly(req.body?.pageId || cfg.defaultPageId);
+  const suppliedIgId = metaDigitsOnly(req.body?.instagramAccountId || cfg.defaultInstagramAccountId);
+  const suppliedToken = String(req.body?.pageAccessToken || '').trim();
+
+  if (!pageId) {
+    return res.status(400).json({ error: 'Facebook Page ID (digits) is required.' });
+  }
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'FIREBASE_SERVICE_ACCOUNT_JSON is required to save Meta Lead Ads settings.' });
+  }
+  if (suppliedToken && !cfg.tokenEncryptionConfigured) {
+    return res.status(503).json({ error: 'META_TOKEN_ENCRYPTION_KEY (min 16 chars) is required before storing a Page Access Token.' });
+  }
+
+  try {
+    const existing = await firestoreGetDoc(`metaLeadAccounts/${encodeURIComponent(target.tenantSlug)}`);
+    let encryptedPageAccessToken = existing?.encryptedPageAccessToken || null;
+    if (suppliedToken) {
+      encryptedPageAccessToken = encryptToken(suppliedToken, cfg.tokenEncryptionKey);
+    }
+    const effectiveToken = suppliedToken || resolveMetaLeadPageToken(existing, cfg);
+    let pageName = String(existing?.pageName || '');
+    let instagramAccountId = suppliedIgId || String(existing?.instagramAccountId || '');
+    let instagramUsername = String(existing?.instagramUsername || '');
+    let forms = Array.isArray(existing?.forms) ? existing.forms : [];
+    let verifiedWithGraph = false;
+    let lastError = '';
+
+    if (effectiveToken) {
+      const pageInfo = await fetchMetaPageInfo({ pageId, accessToken: effectiveToken, graphVersion: cfg.graphVersion });
+      pageName = pageInfo.pageName || pageName;
+      instagramAccountId = pageInfo.instagramAccountId || instagramAccountId;
+      instagramUsername = pageInfo.instagramUsername || instagramUsername;
+      forms = await fetchMetaPageLeadForms({ pageId, accessToken: effectiveToken, graphVersion: cfg.graphVersion });
+      verifiedWithGraph = true;
+    }
+
+    const nowIso = new Date().toISOString();
+    const record = {
+      tenantId: target.tenantId,
+      tenantSlug: target.tenantSlug,
+      pageId,
+      pageName,
+      instagramAccountId,
+      instagramUsername,
+      forms,
+      status: effectiveToken ? 'connected' : 'pending_token',
+      verifiedWithGraph,
+      lastError,
+      updatedAt: nowIso,
+      connectedAt: existing?.connectedAt || nowIso
+    };
+    if (encryptedPageAccessToken) {
+      record.encryptedPageAccessToken = encryptedPageAccessToken;
+    }
+    await firestoreUpsertDoc('metaLeadAccounts', target.tenantSlug, record);
+
+    return res.json({
+      ok: true,
+      connected: Boolean(effectiveToken),
+      verifiedWithGraph,
+      pageId,
+      pageName,
+      instagramAccountId,
+      instagramUsername,
+      formCount: forms.length,
+      forms,
+      message: verifiedWithGraph
+        ? `Connected "${pageName || pageId}" (${forms.length} form(s)). Awaiting real Meta test lead webhook to mark Live.`
+        : 'Page ID saved. Configure META_LEAD_ADS_PAGE_ACCESS_TOKEN or provide a Page token to verify forms and sync leads.'
+    });
+  } catch (err) {
+    const safeErr = metaLeadSafeError(err);
+    console.error('Meta Lead Ads connect error:', safeErr);
+    return res.status(err.status || 502).json({ error: safeErr });
+  }
+});
+
+app.get('/api/meta-leads/forms', requireAnyAuthenticatedSession, async (req, res) => {
+  const target = resolveCoexistenceTenant(req);
+  const cfg = getMetaLeadAdsConfig();
+  if (!getFirebaseServiceAccount()) {
+    return res.json({ ok: true, serverStorageReady: false, forms: [] });
+  }
+  try {
+    const doc = await firestoreGetDoc(`metaLeadAccounts/${encodeURIComponent(target.tenantSlug)}`);
+    if (!doc || doc.status === 'disconnected') {
+      return res.json({ ok: true, forms: [] });
+    }
+    let forms = Array.isArray(doc.forms) ? doc.forms : [];
+    const wantRefresh = String(req.query?.refresh || '') === '1';
+    if (wantRefresh) {
+      const token = resolveMetaLeadPageToken(doc, cfg);
+      if (!token || !doc.pageId) {
+        return res.status(400).json({ error: 'Connect a Facebook Page with a valid Page Access Token first.' });
+      }
+      forms = await fetchMetaPageLeadForms({ pageId: doc.pageId, accessToken: token, graphVersion: cfg.graphVersion });
+      await firestorePatchFields(
+        `metaLeadAccounts/${encodeURIComponent(target.tenantSlug)}`,
+        toFirestoreFields({ forms, updatedAt: new Date().toISOString() })
+      );
+    }
+    return res.json({ ok: true, forms });
+  } catch (err) {
+    const safeErr = metaLeadSafeError(err);
+    return res.status(502).json({ error: safeErr });
+  }
+});
+
+app.post('/api/meta-leads/sync', requireTenantAdminOrSuper, async (req, res) => {
+  if (isRateLimited(req, 'meta-leads-sync', 10, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many manual sync requests. Please wait before retrying.' });
+  }
+  const target = resolveCoexistenceTenant(req);
+  const cfg = getMetaLeadAdsConfig();
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'FIREBASE_SERVICE_ACCOUNT_JSON is required for manual Meta Lead Ads sync.' });
+  }
+  const limitPerForm = Math.max(1, Math.min(100, Number(req.body?.limit) || 25));
+  const nowIso = new Date().toISOString();
+  try {
+    const doc = await firestoreGetDoc(`metaLeadAccounts/${encodeURIComponent(target.tenantSlug)}`);
+    if (!doc || doc.status === 'disconnected' || !doc.pageId) {
+      return res.status(404).json({ error: 'No connected Facebook Page found for this workspace.' });
+    }
+    const token = resolveMetaLeadPageToken(doc, cfg);
+    if (!token) {
+      return res.status(503).json({ error: 'Meta Page Access Token is not configured on this server.' });
+    }
+    const forms = await fetchMetaPageLeadForms({ pageId: doc.pageId, accessToken: token, graphVersion: cfg.graphVersion });
+    let fetched = 0;
+    let created = 0;
+    let duplicates = 0;
+    let errors = 0;
+
+    for (const form of forms) {
+      try {
+        const rows = await fetchMetaFormLeads({ formId: form.id, accessToken: token, graphVersion: cfg.graphVersion, limit: limitPerForm });
+        for (const graphLead of rows) {
+          fetched++;
+          const resIngest = await ingestSingleMetaLead({
+            graphLead,
+            eventMeta: { pageId: doc.pageId, formId: form.id, leadgenId: graphLead?.id, platform: graphLead?.platform },
+            tenantId: target.tenantId,
+            tenantSlug: target.tenantSlug,
+            sourceKind: 'manual_sync'
+          });
+          if (resIngest.outcome === 'created') created++;
+          else if (resIngest.outcome === 'duplicate_skipped') duplicates++;
+        }
+      } catch (formErr) {
+        errors++;
+        await persistMetaLeadEvent({
+          tenantId: target.tenantId,
+          tenantSlug: target.tenantSlug,
+          metaFormId: form.id,
+          metaPageId: doc.pageId,
+          platform: 'facebook',
+          source: 'Facebook',
+          sourceKind: 'manual_sync',
+          outcome: 'error',
+          receivedAt: nowIso,
+          message: metaLeadSafeError(formErr)
+        });
+      }
+    }
+
+    await firestorePatchFields(
+      `metaLeadAccounts/${encodeURIComponent(target.tenantSlug)}`,
+      toFirestoreFields({
+        forms,
+        lastSyncAt: nowIso,
+        lastError: errors > 0 ? `${errors} form(s) reported sync errors. Check event log.` : '',
+        ...(errors > 0 ? { lastErrorAt: nowIso } : {}),
+        updatedAt: nowIso
+      })
+    );
+
+    return res.json({ ok: true, formsChecked: forms.length, fetched, created, duplicates, errors, syncedAt: nowIso });
+  } catch (err) {
+    const safeErr = metaLeadSafeError(err);
+    await firestorePatchFields(
+      `metaLeadAccounts/${encodeURIComponent(target.tenantSlug)}`,
+      toFirestoreFields({ lastError: safeErr, lastErrorAt: nowIso, updatedAt: nowIso })
+    ).catch(() => {});
+    return res.status(502).json({ error: safeErr });
+  }
+});
+
+app.get('/api/meta-leads/events', requireAnyAuthenticatedSession, async (req, res) => {
+  const target = resolveCoexistenceTenant(req);
+  const limit = Math.max(1, Math.min(100, Number(req.query?.limit) || 25));
+  if (!getFirebaseServiceAccount()) {
+    const filtered = metaLeadPreviewEvents.filter((e) => e.tenantSlug === target.tenantSlug).slice(0, limit);
+    return res.json({ ok: true, serverStorageReady: false, events: filtered });
+  }
+  try {
+    const rows = await firestoreRunSingleFieldQuery('metaLeadEvents', 'tenantSlug', target.tenantSlug, Math.max(limit, 100));
+    rows.sort((a, b) => String(b.receivedAt || '').localeCompare(String(a.receivedAt || '')));
+    return res.json({ ok: true, serverStorageReady: true, events: rows.slice(0, limit) });
+  } catch (err) {
+    console.error('Meta Lead Ads events read error:', metaLeadSafeError(err));
+    return res.status(502).json({ error: 'Unable to load Meta Lead Ads events.' });
+  }
+});
+
+app.post('/api/meta-leads/disconnect', requireTenantAdminOrSuper, async (req, res) => {
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'FIREBASE_SERVICE_ACCOUNT_JSON is required to disconnect stored credentials.' });
+  }
+  const target = resolveCoexistenceTenant(req);
+  try {
+    const existing = await firestoreGetDoc(`metaLeadAccounts/${encodeURIComponent(target.tenantSlug)}`);
+    if (!existing) {
+      return res.json({ ok: true, disconnected: true, alreadyDisconnected: true });
+    }
+    const nowIso = new Date().toISOString();
+    await firestorePatchFields(
+      `metaLeadAccounts/${encodeURIComponent(target.tenantSlug)}`,
+      toFirestoreFields({ status: 'disconnected', disconnectedAt: nowIso, updatedAt: nowIso }),
+      ['encryptedPageAccessToken']
+    );
+    return res.json({ ok: true, disconnected: true, tenantSlug: target.tenantSlug, disconnectedAt: nowIso });
+  } catch (err) {
+    console.error('Meta Lead Ads disconnect error:', metaLeadSafeError(err));
+    return res.status(502).json({ error: 'Failed to disconnect Meta Lead Ads.' });
   }
 });
 
@@ -2861,6 +3498,50 @@ app.post('/api/admin/reset', (req, res) => {
   claimedAdminRecord = hashPasswordScrypt(newPassword);
   adminSessions.clear();
   res.json({ ok: true });
+});
+
+app.post('/api/admin/tenants/set-password', requireAdminSession, async (req, res) => {
+  if (isRateLimited(req, 'admin-tenant-pw', 20, 10 * 60 * 1000)) {
+    return res.status(429).json({ error: 'Too many password reset requests. Please wait.' });
+  }
+  if (!getFirebaseServiceAccount()) {
+    return res.status(503).json({ error: 'FIREBASE_SERVICE_ACCOUNT_JSON is required for server-side password updates.' });
+  }
+  const tenantId = String(req.body?.tenantId || '').trim().toLowerCase();
+  const newPassword = String(req.body?.password || '').trim();
+  if (!tenantId) {
+    return res.status(400).json({ error: 'Tenant ID is required.' });
+  }
+  if (!isStrongPassword(newPassword)) {
+    return res.status(400).json({ error: 'Password must be at least 8 characters and include both a letter and a number.' });
+  }
+  try {
+    const hashed = makePbkdf2HashServer(newPassword);
+    const nowIso = new Date().toISOString();
+    const matches = await firestoreRunSingleFieldQuery('tenants', 'tenantId', tenantId, 10);
+    const docIds = new Set(matches.map((m) => m.docId).filter(Boolean));
+    if (docIds.size === 0) {
+      docIds.add(tenantId);
+    }
+    const updatedDocs = [];
+    for (const docId of docIds) {
+      await firestorePatchFields(
+        `tenants/${encodeURIComponent(docId)}`,
+        {
+          tenantId: { stringValue: tenantId },
+          passwordHash: { stringValue: hashed.hash },
+          salt: { stringValue: hashed.salt },
+          updatedAt: { timestampValue: nowIso }
+        },
+        ['password']
+      );
+      updatedDocs.push(docId);
+    }
+    return res.json({ ok: true, tenantId, updatedCount: updatedDocs.length });
+  } catch (err) {
+    console.error('Admin tenant password update error:', err && err.message ? err.message : err);
+    return res.status(502).json({ error: 'Failed to update tenant password on server.' });
+  }
 });
 
 app.post('/api/admin/logout', (req, res) => {

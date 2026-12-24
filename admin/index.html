@@ -634,6 +634,53 @@
                 </div>
                 <div id="waCoexContacts" class="haf-wa-timeline" style="max-height:140px;">No synced WhatsApp contacts yet.</div>
             </div>
+
+            <div id="metaLeadAdsCard" class="haf-section-card">
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+                    <h3 style="margin:0;">📣 Facebook &amp; Instagram Lead Ads</h3>
+                    <span id="metaLeadsBadge" class="haf-pill warn">Preview / Not Configured</span>
+                </div>
+                <div style="font-size:.76rem;color:#94a3b8;margin-bottom:10px;">Automatically captures Facebook &amp; Instagram Lead Generation Form submissions into the existing CRM Leads module with duplicate protection (Meta Lead ID + mobile).</div>
+                <div id="metaLeadsDetails" class="haf-ocr-grid" style="margin-bottom:10px;"></div>
+                <div id="metaLeadsErrorBox" style="display:none;margin-bottom:10px;padding:8px 10px;border-radius:6px;border:1px solid #ef4444;background:rgba(239,68,68,.12);color:#fecaca;font-size:.75rem;"></div>
+                <div class="haf-btn-row">
+                    <button id="metaLeadsSyncBtn" type="button" class="btn-action" style="background:#0284c7;color:#fff;font-weight:800;" onclick="syncMetaLeadAdsNow()">🔄 Sync Leads Now</button>
+                    <button type="button" class="btn-action" onclick="refreshMetaLeadAdsForms()">📋 Refresh Forms</button>
+                    <button type="button" class="btn-action" onclick="refreshMetaLeadAdsStatus(); refreshMetaLeadAdsEvents();">↻ Refresh Status</button>
+                    <button type="button" class="btn-action" style="background:#374151;color:#f3f4f6;" onclick="disconnectMetaLeadAds()">🔌 Disconnect</button>
+                </div>
+                <div id="metaLeadsStatusMsg" class="haf-status-msg" role="status" aria-live="polite"></div>
+                <details id="metaLeadsConfigDetails" style="margin-top:10px;border:1px solid #334155;border-radius:8px;padding:8px 10px;background:#0f172a;">
+                    <summary style="cursor:pointer;font-size:.78rem;font-weight:700;color:#cbd5e1;">⚙️ Connect Facebook Page &amp; Instagram Lead Ads</summary>
+                    <div style="font-size:.72rem;color:#94a3b8;margin:8px 0 10px;">Webhook callback: <code>/api/webhooks/meta-leads</code>. Optional Page Access Token is encrypted server-side with AES-256-GCM, masked, never saved in browser storage, and cleared immediately before submit.</div>
+                    <div class="haf-ocr-grid" style="margin-bottom:10px;">
+                        <label style="display:flex;flex-direction:column;gap:4px;font-size:.72rem;color:#cbd5e1;">
+                            <span>Facebook Page ID (required)</span>
+                            <input id="metaLeadsPageIdInput" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" autocapitalize="off" data-lpignore="true" placeholder="e.g. 123456789012345" style="width:100%;padding:7px 9px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-size:.78rem;">
+                        </label>
+                        <label style="display:flex;flex-direction:column;gap:4px;font-size:.72rem;color:#cbd5e1;">
+                            <span>Instagram Account ID (optional)</span>
+                            <input id="metaLeadsIgIdInput" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" autocapitalize="off" data-lpignore="true" placeholder="Auto-detected if linked" style="width:100%;padding:7px 9px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-size:.78rem;">
+                        </label>
+                        <label style="display:flex;flex-direction:column;gap:4px;font-size:.72rem;color:#cbd5e1;grid-column:1 / -1;">
+                            <span>Page Access Token (optional · masked · server-encrypted)</span>
+                            <input id="metaLeadsTokenInput" type="password" autocomplete="off" spellcheck="false" autocapitalize="off" data-lpignore="true" data-form-type="other" placeholder="Leave blank if META_LEAD_ADS_PAGE_ACCESS_TOKEN is set on server" style="width:100%;padding:7px 9px;border-radius:6px;border:1px solid #475569;background:#1e293b;color:#f8fafc;font-size:.78rem;">
+                        </label>
+                    </div>
+                    <div class="haf-btn-row">
+                        <button id="metaLeadsConnectBtn" type="button" class="btn-action" style="background:#16a34a;color:#fff;font-weight:800;" onclick="connectMetaLeadAds()">🔗 Connect / Verify Page</button>
+                    </div>
+                </details>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin:12px 0 6px;">
+                    <h4 style="margin:0;font-size:.82rem;color:#cbd5e1;">📋 Connected Lead Forms</h4>
+                </div>
+                <div id="metaLeadsFormsList" class="haf-wa-timeline" style="max-height:140px;">No connected Meta lead forms fetched yet.</div>
+                <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;margin:12px 0 6px;">
+                    <h4 style="margin:0;font-size:.82rem;color:#cbd5e1;">🧾 Sync &amp; Duplicate Protection Log</h4>
+                    <button type="button" class="btn-quick" onclick="refreshMetaLeadAdsEvents()">↻ Load Events</button>
+                </div>
+                <div id="metaLeadsEventsList" class="haf-wa-timeline" style="max-height:160px;">Webhook endpoint: /api/webhooks/meta-leads (X-Hub-Signature-256 verified)</div>
+            </div>
         </div>
     </div>
 </div>
@@ -2097,6 +2144,7 @@
 <script src="assets/js/app.js?v=20261221-3"></script>
 <script src="assets/js/crm-upgrades.js?v=20261223-5"></script>
 <script src="assets/js/whatsapp-coexistence.js?v=20261223-1"></script>
+<script src="assets/js/meta-lead-ads.js?v=20261224-1"></script>
 <script src="assets/js/next-level.js?v=20261223-3"></script>
 <script src="assets/js/home-loan.js?v=20261223-5"></script>
 <script src="assets/js/insurance.js?v=20261223-1"></script>

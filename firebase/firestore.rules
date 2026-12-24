@@ -136,6 +136,19 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Meta Facebook & Instagram Lead Ads collections (strictly server-proxied on Spark plan)
+    match /metaLeadAccounts/{accountId} {
+      allow read, write: if false; // Contains encrypted per-tenant Meta Page Access Token
+    }
+
+    match /metaLeadIdempotency/{keyId} {
+      allow read, write: if false;
+    }
+
+    match /metaLeadEvents/{eventId} {
+      allow read, write: if false;
+    }
+
     // HOME LOAN collections — strictly tenant-isolated and role-gated
     match /homeLoanCases/{caseId} {
       allow read: if isTenantMember(resource.data.tenantId) || isTenantMember(resource.data.tenantSlug);

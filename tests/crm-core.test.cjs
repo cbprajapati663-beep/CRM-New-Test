@@ -1167,3 +1167,337 @@ test('Insurance Management Module: HTML, products, classification, dedupe, polic
   assert.ok(serverSrc.includes("app.get('/api/home-loan/cases'"), 'Home Loan API preserved');
 });
 
+test('Facebook & Instagram Lead Ads: parsing, mapping, deduplication, redaction, rules, UI, and HTTP security', async () => {
+  const { spawn } = require('node:child_process');
+  const net = require('node:net');
+  const meta = require('../server/meta-lead-ads');
+
+  // 1. Default Graph API version & config hygiene
+  assert.equal(meta.DEFAULT_META_LEAD_GRAPH_VERSION, 'v25.0');
+  assert.equal(meta.normalizeLeadGraphVersion('invalid'), 'v25.0');
+  assert.equal(meta.normalizeLeadGraphVersion('v25.0'), 'v25.0');
+
+  // 2. Webhook event extraction for Facebook (page) & Instagram
+  const fbExtracted = meta.extractLeadgenEvents({
+    object: 'page',
+    entry: [{
+      id: '100200300400',
+      changes: [{
+        field: 'leadgen',
+        value: {
+          leadgen_id: '900100200',
+          form_id: '555666777',
+          page_id: '100200300400',
+          ad_id: '111222',
+          campaign_id: '333444',
+          created_time: 1766560000
+        }
+      }, {
+        field: 'feed',
+        value: { verb: 'add' }
+      }]
+    }]
+  });
+  assert.equal(fbExtracted.validObject, true);
+  assert.equal(fbExtracted.events.length, 1);
+  assert.equal(fbExtracted.events[0].platform, 'facebook');
+  assert.equal(fbExtracted.events[0].source, 'Facebook');
+  assert.equal(fbExtracted.events[0].leadgenId, '900100200');
+  assert.equal(fbExtracted.events[0].formId, '555666777');
+  assert.equal(fbExtracted.events[0].pageId, '100200300400');
+  assert.deepEqual(fbExtracted.ignoredFields, ['feed']);
+
+  const igExtracted = meta.extractLeadgenEvents({
+    object: 'instagram',
+    entry: [{
+      id: '888999000',
+      changes: [{
+        field: 'leadgen',
+        value: {
+          leadgen_id: '900100201',
+          form_id: '555666778',
+          page_id: '888999000',
+          created_time: 1766560100
+        }
+      }]
+    }]
+  });
+  assert.equal(igExtracted.validObject, true);
+  assert.equal(igExtracted.events.length, 1);
+  assert.equal(igExtracted.events[0].platform, 'instagram');
+  assert.equal(igExtracted.events[0].source, 'Instagram');
+
+  const igOnPageExtracted = meta.extractLeadgenEvents({
+    object: 'page',
+    entry: [{
+      id: '100200300400',
+      changes: [{
+        field: 'leadgen',
+        value: {
+          leadgen_id: '900100202',
+          form_id: '555666777',
+          platform: 'ig',
+          created_time: 1766560200
+        }
+      }]
+    }]
+  });
+  assert.equal(igOnPageExtracted.events[0].platform, 'instagram');
+  assert.equal(igOnPageExtracted.events[0].source, 'Instagram');
+
+  const invalidObj = meta.extractLeadgenEvents({ object: 'whatsapp_business_account', entry: [] });
+  assert.equal(invalidObj.validObject, false);
+  assert.equal(invalidObj.events.length, 0);
+
+  // 3. Lead field mapping into existing Heritage CRM `leads` schema
+  const mappedFb = meta.mapMetaLeadToCrmLead({
+    id: '900100200',
+    form_id: '555666777',
+    ad_id: '111222',
+    ad_name: 'Used Car Loan Gujarat',
+    campaign_id: '333444',
+    campaign_name: 'Dec Auto Campaign',
+    is_organic: false,
+    field_data: [
+      { name: 'full_name', values: ['Amit Sharma'] },
+      { name: 'phone_number', values: ['+91 98765 43210'] },
+      { name: 'email', values: ['amit@example.com'] },
+      { name: 'city', values: ['Ahmedabad'] },
+      { name: 'state', values: ['Gujarat'] },
+      { name: 'vehicle_model', values: ['Hyundai Creta'] },
+      { name: 'vehicle_type', values: ['Used Car Loan'] },
+      { name: 'loan_amount', values: ['6.5 lakh'] },
+      { name: 'remarks', values: ['Call after 5pm'] }
+    ]
+  }, fbExtracted.events[0], 'alpha-fin');
+
+  assert.equal(mappedFb.tenantId, 'alpha-fin');
+  assert.equal(mappedFb.name, 'Amit Sharma');
+  assert.equal(mappedFb.mobile, '9876543210');
+  assert.equal(mappedFb.email, 'amit@example.com');
+  assert.equal(mappedFb.city, 'Ahmedabad');
+  assert.equal(mappedFb.state, 'Gujarat');
+  assert.equal(mappedFb.vehModel, 'Hyundai Creta');
+  assert.equal(mappedFb.loanAmount, 650000);
+  assert.equal(mappedFb.source, 'Facebook');
+  assert.equal(mappedFb.leadSource, 'Facebook');
+  assert.equal(mappedFb.metaLeadId, '900100200');
+  assert.equal(mappedFb.metaFormId, '555666777');
+  assert.equal(mappedFb.metaPageId, '100200300400');
+  assert.equal(mappedFb.status, 'New');
+  assert.equal(mappedFb.payoutStatus, 'Pending');
+
+  // First/last name fallback + Instagram label
+  const mappedIg = meta.mapMetaLeadToCrmLead({
+    id: '900100201',
+    form_id: '555666778',
+    platform: 'ig',
+    field_data: [
+      { name: 'first_name', values: ['Neha'] },
+      { name: 'last_name', values: ['Joshi'] },
+      { name: 'mobile_number', values: ['09988776655'] },
+      { name: 'city', values: ['Surat'] }
+    ]
+  }, igExtracted.events[0], 'alpha-fin');
+  assert.equal(mappedIg.name, 'Neha Joshi');
+  assert.equal(mappedIg.mobile, '9988776655');
+  assert.equal(mappedIg.source, 'Instagram');
+  assert.equal(mappedIg.leadSource, 'Instagram');
+
+  assert.throws(() => meta.mapMetaLeadToCrmLead({}, {}, ''), /tenantId is required/);
+
+  // 4. Duplicate detection (metaLeadId first, then last-10-digit mobile, ignoring deleted)
+  const existing = [
+    { docId: 'L1', name: 'Existing Amit', mobile: '+919876543210', metaLeadId: '900100200', deleted: false },
+    { docId: 'L2', name: 'Deleted User', mobile: '9111222333', metaLeadId: '900999999', deleted: true }
+  ];
+  const dupByMeta = meta.findDuplicateCrmLead(existing, { metaLeadId: '900100200', mobile: '9000000001' });
+  assert.equal(dupByMeta.duplicate, true);
+  assert.equal(dupByMeta.matchedOn, 'metaLeadId');
+  assert.equal(dupByMeta.existingLead.name, 'Existing Amit');
+
+  const dupByMobile = meta.findDuplicateCrmLead(existing, { metaLeadId: '777777', mobile: '9876543210' });
+  assert.equal(dupByMobile.duplicate, true);
+  assert.equal(dupByMobile.matchedOn, 'mobile');
+
+  const ignoreDeleted = meta.findDuplicateCrmLead(existing, { metaLeadId: '900999999', mobile: '9111222333' });
+  assert.equal(ignoreDeleted.duplicate, false);
+
+  // 5. Secret redaction
+  const redacted = meta.safeErrorMessage(
+    new Error('Failed GET ?access_token=SECRET123&fields=id with Bearer TOKEN_XYZ and EAAABCDEFGHIJKLMNOPQRSTUVWX123')
+  );
+  assert.ok(!redacted.includes('SECRET123'));
+  assert.ok(!redacted.includes('TOKEN_XYZ'));
+  assert.ok(!redacted.includes('EAAABCDEFGHIJKLMNOPQRSTUVWX123'));
+  assert.ok(redacted.includes('[REDACTED]'));
+
+  // 6. Firestore rules deny-all protection for Meta Lead Ads server collections
+  const rulesSrc = fs.readFileSync(path.join(ROOT, 'firebase/firestore.rules'), 'utf8');
+  for (const col of ['metaLeadAccounts', 'metaLeadIdempotency', 'metaLeadEvents']) {
+    assert.ok(rulesSrc.includes(`match /${col}/`), `Missing Firestore rule for ${col}`);
+  }
+  assert.ok(rulesSrc.includes('allow read, write: if false;'), 'Server-only Meta collections must deny client access');
+
+  // 7. UI safety & script presence in index.html and admin/index.html
+  const clientSrc = fs.readFileSync(path.join(ROOT, 'assets/js/meta-lead-ads.js'), 'utf8');
+  const clientCodeOnly = clientSrc.replace(/\/\*[\s\S]*?\*\/|\/\/.*$/gm, '');
+  assert.ok(!/innerHTML|outerHTML|document\.write/.test(clientCodeOnly), 'meta-lead-ads.js must use safe DOM APIs only');
+  assert.ok(!/\b(alert|confirm|prompt)\s*\(/.test(clientCodeOnly), 'meta-lead-ads.js must not call native browser dialogs');
+  assert.ok(!/localStorage|sessionStorage/.test(clientCodeOnly), 'meta-lead-ads.js must not store tokens in browser storage');
+
+  for (const htmlRel of ['index.html', 'admin/index.html']) {
+    const html = fs.readFileSync(path.join(ROOT, htmlRel), 'utf8');
+    assert.ok(html.includes('id="metaLeadAdsCard"'), `${htmlRel} missing #metaLeadAdsCard`);
+    assert.ok(html.includes('assets/js/meta-lead-ads.js'), `${htmlRel} missing meta-lead-ads.js script`);
+  }
+
+  // 8. Offline HTTP integration test against spawned server.js (preview mode, no Firebase creds)
+  const port = await new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.once('error', reject);
+    srv.listen(0, '127.0.0.1', () => {
+      const addr = srv.address();
+      srv.close(() => resolve(addr.port));
+    });
+  });
+
+  const testSecret = 'unit_test_meta_app_secret_2026';
+  const testVerifyToken = 'unit_test_verify_token_2026';
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const child = spawn(process.execPath, [path.join(ROOT, 'server.js')], {
+    cwd: ROOT,
+    env: {
+      ...process.env,
+      PORT: String(port),
+      META_APP_SECRET: testSecret,
+      META_LEAD_ADS_VERIFY_TOKEN: testVerifyToken,
+      FIREBASE_SERVICE_ACCOUNT_JSON: '',
+      FIREBASE_SERVICE_ACCOUNT: '',
+      GOOGLE_APPLICATION_CREDENTIALS: ''
+    },
+    stdio: 'ignore'
+  });
+
+  const signBody = (raw) =>
+    `sha256=${crypto.createHmac('sha256', testSecret).update(raw).digest('hex')}`;
+
+  try {
+    // Wait for /api/health
+    let ready = false;
+    for (let i = 0; i < 40; i++) {
+      try {
+        const r = await fetch(`${baseUrl}/api/health`);
+        if (r.ok) { ready = true; break; }
+      } catch (_) {}
+      await new Promise((res) => setTimeout(res, 100));
+    }
+    assert.ok(ready, 'Test server did not become ready');
+
+    // Static protection: server helper must not be downloadable
+    const leakRes = await fetch(`${baseUrl}/server/meta-lead-ads.js`);
+    assert.equal(leakRes.status, 404);
+
+    // Auth boundaries
+    for (const [method, url] of [
+      ['GET', '/api/meta-leads/status'],
+      ['POST', '/api/meta-leads/connect'],
+      ['POST', '/api/meta-leads/sync'],
+      ['POST', '/api/meta-leads/disconnect'],
+      ['POST', '/api/admin/tenants/set-password']
+    ]) {
+      const res = await fetch(`${baseUrl}${url}`, {
+        method,
+        headers: { 'Content-Type': 'application/json' },
+        body: method === 'POST' ? JSON.stringify({}) : undefined
+      });
+      assert.equal(res.status, 401, `${method} ${url} must require auth`);
+    }
+
+    // Webhook GET verification challenge
+    const okCh = await fetch(`${baseUrl}/api/webhooks/meta-leads?hub.mode=subscribe&hub.verify_token=${testVerifyToken}&hub.challenge=CHAL123`);
+    assert.equal(okCh.status, 200);
+    assert.equal(await okCh.text(), 'CHAL123');
+
+    const badTok = await fetch(`${baseUrl}/api/webhooks/meta-leads?hub.mode=subscribe&hub.verify_token=wrong&hub.challenge=CHAL123`);
+    assert.equal(badTok.status, 403);
+
+    const badParams = await fetch(`${baseUrl}/api/webhooks/meta-leads?hub.mode=unsubscribe`);
+    assert.equal(badParams.status, 400);
+
+    // Webhook POST invalid signature rejected
+    const sampleFbPayload = JSON.stringify({
+      object: 'page',
+      entry: [{
+        id: '100200300400',
+        changes: [{
+          field: 'leadgen',
+          value: { leadgen_id: '700001', form_id: '800001', page_id: '100200300400', created_time: 1766560000 }
+        }]
+      }]
+    });
+    const badSig = await fetch(`${baseUrl}/api/webhooks/meta-leads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-hub-signature-256': 'sha256=deadbeef' },
+      body: sampleFbPayload
+    });
+    assert.equal(badSig.status, 401);
+
+    // Webhook POST unsupported object rejected
+    const waPayload = JSON.stringify({ object: 'whatsapp_business_account', entry: [] });
+    const badObj = await fetch(`${baseUrl}/api/webhooks/meta-leads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-hub-signature-256': signBody(waPayload) },
+      body: waPayload
+    });
+    assert.equal(badObj.status, 404);
+
+    // Webhook POST valid signed Facebook & Instagram leadgen events
+    const okFb = await fetch(`${baseUrl}/api/webhooks/meta-leads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-hub-signature-256': signBody(sampleFbPayload) },
+      body: sampleFbPayload
+    });
+    assert.equal(okFb.status, 200);
+    const fbJson = await okFb.json();
+    assert.equal(fbJson.ok, true);
+    assert.equal(fbJson.previewAccepted, 1);
+    assert.equal(fbJson.errors, 0);
+
+    // Replay same leadgen webhook -> deduped
+    const dupFb = await fetch(`${baseUrl}/api/webhooks/meta-leads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-hub-signature-256': signBody(sampleFbPayload) },
+      body: sampleFbPayload
+    });
+    assert.equal(dupFb.status, 200);
+    const dupJson = await dupFb.json();
+    assert.equal(dupJson.duplicates, 1);
+
+    const sampleIgPayload = JSON.stringify({
+      object: 'instagram',
+      entry: [{
+        id: '999888777',
+        changes: [{
+          field: 'leadgen',
+          value: { leadgen_id: '700002', form_id: '800002', page_id: '999888777', created_time: 1766560100 }
+        }]
+      }]
+    });
+    const okIg = await fetch(`${baseUrl}/api/webhooks/meta-leads`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-hub-signature-256': signBody(sampleIgPayload) },
+      body: sampleIgPayload
+    });
+    assert.equal(okIg.status, 200);
+    const igJson = await okIg.json();
+    assert.equal(igJson.ok, true);
+    assert.equal(igJson.previewAccepted, 1);
+    assert.equal(igJson.errors, 0);
+  } finally {
+    child.kill('SIGTERM');
+    await new Promise((res) => child.once('exit', res));
+  }
+});
+
+

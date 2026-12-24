@@ -1994,7 +1994,11 @@
         }
 
         try {
-            const docRef = tenantsCollection.doc(tid);
+            const existingCached = isEditing
+                ? getStoredTenants().find(x => x.tenantId && x.tenantId.toLowerCase() === tid)
+                : null;
+            const targetDocId = (existingCached && existingCached.docId) ? existingCached.docId : tid;
+            const docRef = tenantsCollection.doc(targetDocId);
             const existing = await docRef.get();
 
             if (!isEditing && existing.exists) {
@@ -2016,14 +2020,38 @@
                 updatedAt: firebase.firestore.FieldValue.serverTimestamp()
             };
 
+            let serverPasswordUpdated = false;
             if (pass) {
                 const hashed = await makeStaffPasswordHash(pass);
                 tenantData.passwordHash = hashed.hash;
                 tenantData.salt = hashed.salt;
                 tenantData.password = firebase.firestore.FieldValue.delete();
+
+                // Persist password server-side via admin Bearer token so updates succeed even
+                // without a Firebase Auth custom claim and also heal any duplicate tenant docs.
+                try {
+                    const fetchFn = window.hafApiFetch || fetch;
+                    const pwResp = await fetchFn('/api/admin/tenants/set-password', {
+                        method: 'POST',
+                        skipAuth: true,
+                        headers: {
+                            'Content-Type': 'application/json',
+                            Authorization: 'Bearer ' + adminAuthToken
+                        },
+                        body: JSON.stringify({ tenantId: tid, password: pass })
+                    });
+                    if (pwResp.ok) {
+                        serverPasswordUpdated = true;
+                    }
+                } catch (_) {}
             }
 
-            await docRef.set(tenantData, { merge: true });
+            try {
+                await docRef.set(tenantData, { merge: true });
+            } catch (writeErr) {
+                if (!serverPasswordUpdated) throw writeErr;
+                console.warn('Direct Firestore tenant metadata update skipped after server password sync:', writeErr && writeErr.message);
+            }
             await loadTenantsFromFirestore();
             closeAddTenantModal();
             renderAdminMasterUserCards();
