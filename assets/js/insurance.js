@@ -153,6 +153,8 @@
         customProducts: [],
         retryQueue: [],
         syncBanner: '',
+        storageMode: 'local',
+        lastAuthReady: false,
         leadsPage: 1,
         leadsSort: 'date_desc',
         leadsSearch: '',
@@ -334,6 +336,36 @@
             try { return firebase.firestore(); } catch (_) { return null; }
         }
         return null;
+    }
+
+    function getServerAuthToken() {
+        var c = core();
+        var adminTok = typeof c.getAdminAuthToken === 'function' ? c.getAdminAuthToken() : '';
+        var userTok = window.hafAuthToken && typeof window.hafAuthToken.get === 'function' ? window.hafAuthToken.get() : '';
+        return adminTok || userTok || '';
+    }
+
+    function insApiFetch(path, options) {
+        var opts = Object.assign({}, options || {});
+        var headers = Object.assign({ 'Content-Type': 'application/json' }, opts.headers || {});
+        var token = getServerAuthToken();
+        if (token && !headers.Authorization && !headers.authorization) {
+            headers.Authorization = 'Bearer ' + token;
+        }
+        opts.headers = headers;
+        if (typeof window.hafApiFetch === 'function') {
+            return window.hafApiFetch(path, opts);
+        }
+        return fetch(path, opts);
+    }
+
+    function isSuperAdminUser() {
+        var u = getUser();
+        return Boolean(u && String(u.role || '').toLowerCase() === 'superadmin');
+    }
+
+    function tenantQuerySuffix() {
+        return isSuperAdminUser() ? ('?tenantId=' + encodeURIComponent(getTenantId())) : '';
     }
 
     function isInsuranceTabActive() {
@@ -559,59 +591,220 @@
         writeLocal('retry_queue', state.retryQueue);
     }
 
+    async function syncFromServerApi() {
+        var q = tenantQuerySuffix();
+        var reqs = [
+            insApiFetch('/api/insurance/leads' + q),
+            insApiFetch('/api/insurance/policies' + q)
+        ];
+        if (canManageAdmin()) {
+            reqs.push(insApiFetch('/api/insurance/rules' + q));
+        }
+        var resps = await Promise.all(reqs);
+        var payloads = await Promise.all(resps.map(async function (r) {
+            var data = await r.json().catch(function () { return {}; });
+            return { ok: r.ok, status: r.status, data: data };
+        }));
+        var leadRes = payloads[0];
+        var polRes = payloads[1];
+        var ruleRes = payloads[2];
+        if (!leadRes.ok || !polRes.ok) {
+            var msg = (leadRes.data && leadRes.data.error) || (polRes.data && polRes.data.error) || ('HTTP ' + leadRes.status);
+            throw new Error(msg);
+        }
+        if (leadRes.data && leadRes.data.serverStorageReady === false) {
+            return { serverStorageReady: false };
+        }
+        state.leads = (Array.isArray(leadRes.data.leads) ? leadRes.data.leads : []).filter(function (x) { return x && !x.deleted; });
+        state.policies = (Array.isArray(polRes.data.policies) ? polRes.data.policies : []).filter(function (x) { return x && !x.deleted; });
+        if (ruleRes && ruleRes.ok && Array.isArray(ruleRes.data.rules)) {
+            state.rules = ruleRes.data.rules;
+        }
+        state.storageMode = 'api';
+        state.syncBanner = '';
+        persistLocal();
+        return { serverStorageReady: true };
+    }
+
     async function syncFromFirestore() {
         var slug = toTenantSlug(getTenantId());
         if (state.activeTenantSlug !== slug) loadAllLocal();
         var db = firestoreDb();
-        if (!db) {
-            state.syncBanner = 'Preview / Local Mode: Records are safely cached per tenant in this browser. Connect Firebase Auth for live cloud sync.';
-            updateBadgesAndPayout();
-            return;
-        }
-        try {
-            var qLeads = db.collection('insuranceLeads').where('tenantSlug', '==', slug).get();
-            var qPols = db.collection('insurancePolicies').where('tenantSlug', '==', slug).get();
-            var qProds = db.collection('insuranceProducts').where('tenantSlug', '==', slug).get();
-            var promises = [qLeads, qPols, qProds];
-            if (canManageAdmin()) {
-                promises.push(db.collection('insuranceCommissionRules').where('tenantSlug', '==', slug).get());
+        var hasToken = Boolean(getServerAuthToken());
+        state.lastAuthReady = Boolean(db || hasToken);
+
+        if (db) {
+            try {
+                var qLeads = db.collection('insuranceLeads').where('tenantSlug', '==', slug).get();
+                var qPols = db.collection('insurancePolicies').where('tenantSlug', '==', slug).get();
+                var qProds = db.collection('insuranceProducts').where('tenantSlug', '==', slug).get();
+                var promises = [qLeads, qPols, qProds];
+                if (canManageAdmin()) {
+                    promises.push(db.collection('insuranceCommissionRules').where('tenantSlug', '==', slug).get());
+                }
+                var res = await Promise.all(promises);
+                state.leads = res[0].docs.map(function (d) { return Object.assign({}, d.data(), { docId: d.id }); }).filter(function (x) { return !x.deleted; });
+                state.policies = res[1].docs.map(function (d) { return Object.assign({}, d.data(), { docId: d.id }); }).filter(function (x) { return !x.deleted; });
+                state.customProducts = res[2].docs.map(function (d) { return Object.assign({}, d.data(), { docId: d.id }); });
+                if (res[3]) {
+                    state.rules = res[3].docs.map(function (d) { return Object.assign({}, d.data(), { docId: d.id }); });
+                }
+                state.storageMode = 'firestore';
+                state.syncBanner = '';
+                persistLocal();
+                updateBadgesAndPayout();
+                if (isInsuranceTabActive()) renderModule();
+                return;
+            } catch (err) {
+                if (hasToken) {
+                    try {
+                        var apiFallback = await syncFromServerApi();
+                        if (apiFallback.serverStorageReady) {
+                            updateBadgesAndPayout();
+                            if (isInsuranceTabActive()) renderModule();
+                            return;
+                        }
+                    } catch (_) {}
+                }
+                state.storageMode = 'local';
+                state.syncBanner = 'Cloud sync warning (' + (err && err.code || 'offline') + '). Showing cached tenant records.';
+                updateBadgesAndPayout();
+                if (isInsuranceTabActive()) renderModule();
+                return;
             }
-            var res = await Promise.all(promises);
-            state.leads = res[0].docs.map(function (d) { return Object.assign({}, d.data(), { docId: d.id }); }).filter(function (x) { return !x.deleted; });
-            state.policies = res[1].docs.map(function (d) { return Object.assign({}, d.data(), { docId: d.id }); }).filter(function (x) { return !x.deleted; });
-            state.customProducts = res[2].docs.map(function (d) { return Object.assign({}, d.data(), { docId: d.id }); });
-            if (res[3]) {
-                state.rules = res[3].docs.map(function (d) { return Object.assign({}, d.data(), { docId: d.id }); });
-            }
-            state.syncBanner = '';
-            persistLocal();
-        } catch (err) {
-            state.syncBanner = 'Cloud sync warning (' + (err && err.code || 'offline') + '). Showing cached tenant records.';
         }
+
+        if (hasToken) {
+            try {
+                var apiRes = await syncFromServerApi();
+                if (apiRes.serverStorageReady) {
+                    updateBadgesAndPayout();
+                    if (isInsuranceTabActive()) renderModule();
+                    return;
+                }
+            } catch (apiErr) {
+                state.storageMode = 'local';
+                state.syncBanner = 'Server sync warning (' + String((apiErr && apiErr.message) || 'offline') + '). Showing cached tenant records.';
+                updateBadgesAndPayout();
+                if (isInsuranceTabActive()) renderModule();
+                return;
+            }
+        }
+
+        state.storageMode = 'local';
+        state.syncBanner = 'Preview / Local Mode: Records are cached in this browser only (not synced to live cloud).';
         updateBadgesAndPayout();
         if (isInsuranceTabActive()) renderModule();
     }
 
-    async function saveDoc(collectionName, docId, payload) {
-        var db = firestoreDb();
-        if (!db) return { ok: true, mode: 'local' };
+    async function saveDocViaApi(collectionName, docId, payload, opts) {
+        var isEdit = Boolean(opts && opts.isEdit);
+        var body = Object.assign({}, payload || {});
+        if (isSuperAdminUser() && !body.tenantId) body.tenantId = getTenantId();
+
+        var endpoint = '';
+        var method = 'POST';
+        var fallbackPost = '';
+        if (collectionName === 'insuranceLeads') {
+            fallbackPost = '/api/insurance/leads';
+            endpoint = isEdit && docId ? ('/api/insurance/leads/' + encodeURIComponent(docId)) : fallbackPost;
+            method = isEdit && docId ? 'PUT' : 'POST';
+        } else if (collectionName === 'insurancePolicies') {
+            fallbackPost = '/api/insurance/policies';
+            endpoint = isEdit && docId ? ('/api/insurance/policies/' + encodeURIComponent(docId)) : fallbackPost;
+            method = isEdit && docId ? 'PUT' : 'POST';
+        } else if (collectionName === 'insuranceCommissionRules') {
+            endpoint = '/api/insurance/rules';
+            method = 'POST';
+        } else {
+            return { ok: false, noApi: true, error: 'This item requires active Firebase Auth.' };
+        }
+
         try {
-            await db.collection(collectionName).doc(docId).set(payload, { merge: true });
-            return { ok: true, mode: 'firestore' };
+            var resp = await insApiFetch(endpoint, { method: method, body: JSON.stringify(body) });
+            if (resp.status === 404 && method === 'PUT' && fallbackPost) {
+                resp = await insApiFetch(fallbackPost, { method: 'POST', body: JSON.stringify(body) });
+            }
+            var data = await resp.json().catch(function () { return {}; });
+            if (resp.status === 503 && data && data.serverStorageReady === false) {
+                return { ok: true, mode: 'local' };
+            }
+            if (!resp.ok) {
+                return { ok: false, error: (data && data.error) || ('HTTP ' + resp.status) };
+            }
+            return {
+                ok: true,
+                mode: 'api',
+                docId: data.leadId || data.policyId || data.ruleId || docId,
+                record: data.record || data.rule || null,
+                deduplicated: Boolean(data.deduplicated),
+                matchedOn: data.matchedOn || null
+            };
         } catch (err) {
-            return { ok: false, error: err && err.code ? (err.code + ': ' + err.message) : String(err) };
+            return { ok: false, error: String((err && err.message) || err) };
+        }
+    }
+
+    async function saveDoc(collectionName, docId, payload, opts) {
+        var db = firestoreDb();
+        var hasToken = Boolean(getServerAuthToken());
+        if (db) {
+            try {
+                await db.collection(collectionName).doc(docId).set(payload, { merge: true });
+                return { ok: true, mode: 'firestore', docId: docId };
+            } catch (err) {
+                if (hasToken && collectionName !== 'insuranceProducts') {
+                    var apiFb = await saveDocViaApi(collectionName, docId, payload, opts);
+                    if (apiFb.ok) return apiFb;
+                }
+                return { ok: false, error: err && err.code ? (err.code + ': ' + err.message) : String(err) };
+            }
+        }
+        if (hasToken && collectionName !== 'insuranceProducts') {
+            return saveDocViaApi(collectionName, docId, payload, opts);
+        }
+        return { ok: true, mode: 'local', docId: docId };
+    }
+
+    async function deleteDocViaApi(collectionName, docId) {
+        var endpoint = '';
+        if (collectionName === 'insuranceLeads') endpoint = '/api/insurance/leads/' + encodeURIComponent(docId);
+        else if (collectionName === 'insurancePolicies') endpoint = '/api/insurance/policies/' + encodeURIComponent(docId);
+        else return { ok: false, noApi: true, error: 'This item requires active Firebase Auth.' };
+        try {
+            var resp = await insApiFetch(endpoint, { method: 'DELETE' });
+            var data = await resp.json().catch(function () { return {}; });
+            if (resp.status === 503 && data && data.serverStorageReady === false) {
+                return { ok: true, mode: 'local' };
+            }
+            if (!resp.ok) {
+                return { ok: false, error: (data && data.error) || ('HTTP ' + resp.status) };
+            }
+            return { ok: true, mode: 'api' };
+        } catch (err) {
+            return { ok: false, error: String((err && err.message) || err) };
         }
     }
 
     async function deleteDocHardOrSoft(collectionName, docId) {
         var db = firestoreDb();
-        if (!db) return { ok: true, mode: 'local' };
-        try {
-            await db.collection(collectionName).doc(docId).delete();
-            return { ok: true, mode: 'firestore' };
-        } catch (err) {
-            return { ok: false, error: err && err.code ? (err.code + ': ' + err.message) : String(err) };
+        var hasToken = Boolean(getServerAuthToken());
+        if (db) {
+            try {
+                await db.collection(collectionName).doc(docId).delete();
+                return { ok: true, mode: 'firestore' };
+            } catch (err) {
+                if (hasToken && (collectionName === 'insuranceLeads' || collectionName === 'insurancePolicies')) {
+                    var apiFb = await deleteDocViaApi(collectionName, docId);
+                    if (apiFb.ok) return apiFb;
+                }
+                return { ok: false, error: err && err.code ? (err.code + ': ' + err.message) : String(err) };
+            }
         }
+        if (hasToken && (collectionName === 'insuranceLeads' || collectionName === 'insurancePolicies')) {
+            return deleteDocViaApi(collectionName, docId);
+        }
+        return { ok: true, mode: 'local' };
     }
 
     /* ---------------- CSV Export (Excel UTF-8 BOM) ---------------- */
@@ -849,10 +1042,11 @@
                                 remarks: record.remarks || 'Duplicate enquiry merged.'
                             }])
                         });
-                        var mRes = await saveDoc('insuranceLeads', merged.docId, merged);
+                        var mRes = await saveDoc('insuranceLeads', merged.docId, merged, { isEdit: true });
                         if (!mRes.ok) { errBox.textContent = 'Save error: ' + mRes.error; errBox.style.display = 'block'; return; }
-                        var idx = state.leads.findIndex(function (x) { return x.docId === merged.docId; });
-                        if (idx !== -1) state.leads[idx] = merged;
+                        var savedMerged = mRes.record ? Object.assign({}, merged, mRes.record, { docId: mRes.docId || merged.docId }) : merged;
+                        var idx = state.leads.findIndex(function (x) { return x.docId === savedMerged.docId || x.docId === merged.docId; });
+                        if (idx !== -1) state.leads[idx] = savedMerged;
                         persistLocal();
                         closeModalById('insLeadModal');
                         toast('Duplicate detected (' + dup.matchedOn.join(', ') + ') — existing lead history updated!', 'warn');
@@ -866,18 +1060,23 @@
                 }
 
                 saveBtn.disabled = true;
-                var res = await saveDoc('insuranceLeads', record.docId, record);
+                var res = await saveDoc('insuranceLeads', record.docId, record, { isEdit: isEdit });
                 saveBtn.disabled = false;
-                if (!res.ok) { errBox.textContent = 'Firestore error: ' + res.error; errBox.style.display = 'block'; return; }
+                if (!res.ok) { errBox.textContent = 'Save error: ' + res.error; errBox.style.display = 'block'; return; }
+                var savedLead = res.record ? Object.assign({}, record, res.record, { docId: res.docId || record.docId }) : record;
                 if (isEdit) {
-                    var pos = state.leads.findIndex(function (x) { return x.docId === record.docId; });
-                    if (pos !== -1) state.leads[pos] = record;
+                    var pos = state.leads.findIndex(function (x) { return x.docId === record.docId || x.docId === savedLead.docId; });
+                    if (pos !== -1) state.leads[pos] = savedLead;
+                } else if (res.deduplicated) {
+                    var dPos = state.leads.findIndex(function (x) { return x.docId === savedLead.docId; });
+                    if (dPos !== -1) state.leads[dPos] = savedLead;
+                    else state.leads.unshift(savedLead);
                 } else {
-                    state.leads.unshift(record);
+                    state.leads.unshift(savedLead);
                 }
                 persistLocal();
                 closeModalById('insLeadModal');
-                toast(isEdit ? 'Insurance lead updated.' : 'Insurance lead created.');
+                toast(isEdit ? 'Insurance lead updated.' : (res.deduplicated ? 'Duplicate lead merged in cloud!' : 'Insurance lead created.'));
                 renderModule();
                 updateBadgesAndPayout();
             }
@@ -1165,15 +1364,16 @@
                 policyRecord.policyStatus = computePolicyStatus(policyRecord);
 
                 saveBtn.disabled = true;
-                var res = await saveDoc('insurancePolicies', policyDocId, policyRecord);
+                var res = await saveDoc('insurancePolicies', policyDocId, policyRecord, { isEdit: isEdit });
                 saveBtn.disabled = false;
                 if (!res.ok) { errBox.textContent = 'Save error: ' + res.error; errBox.style.display = 'block'; return; }
+                var savedPolicy = res.record ? Object.assign({}, policyRecord, res.record, { docId: res.docId || policyDocId }) : policyRecord;
 
                 if (isEdit) {
-                    var idx = state.policies.findIndex(function (x) { return x.docId === policyDocId; });
-                    if (idx !== -1) state.policies[idx] = policyRecord;
+                    var idx = state.policies.findIndex(function (x) { return x.docId === policyDocId || x.docId === savedPolicy.docId; });
+                    if (idx !== -1) state.policies[idx] = savedPolicy;
                 } else {
-                    state.policies.unshift(policyRecord);
+                    state.policies.unshift(savedPolicy);
                 }
 
                 // Mark old policy as Renewed
@@ -1181,15 +1381,15 @@
                     var oldIdx = state.policies.findIndex(function (x) { return x.docId === p.docId; });
                     if (oldIdx !== -1) {
                         state.policies[oldIdx] = Object.assign({}, state.policies[oldIdx], { policyStatus: 'Renewed', updatedAt: nowIso });
-                        saveDoc('insurancePolicies', p.docId, state.policies[oldIdx]);
+                        saveDoc('insurancePolicies', p.docId, state.policies[oldIdx], { isEdit: true });
                     }
                 }
                 // Update source lead status to Policy Issued
                 if (fromLead && fromLead.docId) {
                     var lIdx = state.leads.findIndex(function (x) { return x.docId === fromLead.docId; });
                     if (lIdx !== -1) {
-                        state.leads[lIdx] = Object.assign({}, state.leads[lIdx], { status: 'Policy Issued', linkedPolicyId: policyDocId, updatedAt: nowIso });
-                        saveDoc('insuranceLeads', fromLead.docId, state.leads[lIdx]);
+                        state.leads[lIdx] = Object.assign({}, state.leads[lIdx], { status: 'Policy Issued', linkedPolicyId: savedPolicy.docId || policyDocId, updatedAt: nowIso });
+                        saveDoc('insuranceLeads', fromLead.docId, state.leads[lIdx], { isEdit: true });
                     }
                 }
                 persistLocal();
@@ -1849,7 +2049,7 @@
                             updatedAt: nowIso,
                             statusHistory: (l.statusHistory || []).concat([{ fromStatus: l.status, toStatus: inlineSt.value, changedAt: nowIso }])
                         });
-                        var res = await saveDoc('insuranceLeads', l.docId, updated);
+                        var res = await saveDoc('insuranceLeads', l.docId, updated, { isEdit: true });
                         if (!res.ok) { toast('Status update failed: ' + res.error, 'error'); inlineSt.value = l.status; return; }
                         var idx = state.leads.findIndex(function (x) { return x.docId === l.docId; });
                         if (idx !== -1) state.leads[idx] = updated;
@@ -2301,16 +2501,22 @@
             var u = getUser();
             if (!u) return;
             var curSlug = toTenantSlug(getTenantId());
+            var authReady = Boolean(firestoreDb() || getServerAuthToken());
             if (curSlug !== state.activeTenantSlug) {
                 loadAllLocal();
                 updateBadgesAndPayout();
                 if (isInsuranceTabActive()) renderModule();
+                syncFromFirestore();
+            } else if (authReady && !state.lastAuthReady) {
                 syncFromFirestore();
             } else {
                 var tab = document.getElementById('tabInsurance');
                 if (tab) tab.style.display = isMasterAdminWithoutTenant() ? 'none' : '';
             }
         }, 1200);
+        if (getUser() && (firestoreDb() || getServerAuthToken())) {
+            syncFromFirestore();
+        }
     }
 
     if (document.readyState === 'loading') {

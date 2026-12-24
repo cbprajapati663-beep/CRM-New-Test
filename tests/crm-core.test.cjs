@@ -1157,6 +1157,10 @@ test('Insurance Management Module: HTML, products, classification, dedupe, polic
   assert.ok(!/\bconfirm\s*\(/.test(insCodeOnly), 'insurance.js must not call confirm()');
   assert.ok(!/\balert\s*\(/.test(insCodeOnly), 'insurance.js must not call alert()');
   assert.ok(!/innerHTML/.test(insCodeOnly), 'insurance.js must not use innerHTML');
+  assert.ok(insCodeOnly.includes('/api/insurance/leads'), 'insurance.js must sync leads via server API');
+  assert.ok(insCodeOnly.includes('/api/insurance/policies'), 'insurance.js must sync policies via server API');
+  assert.ok(insCodeOnly.includes('/api/insurance/rules'), 'insurance.js must sync rules via server API');
+  assert.ok(insCodeOnly.includes('hafApiFetch'), 'insurance.js must route API calls through hafApiFetch');
 
   // 11. Server routes exist without disturbing legacy WhatsApp or Home Loan routes
   const serverSrc = fs.readFileSync(path.join(ROOT, 'server.js'), 'utf8');
